@@ -92,6 +92,11 @@ CONTROLLERS = (
     "actuator_roll",
     "actuator_roll_tuned",
     "scp_warm_roll",
+    # RCS fan-array variants: roll + direct lateral translation (and
+    # optional pitch/yaw assist) via the canted fan ring; needs --edf-rcs.
+    "pid_rcs",
+    "actuator_rcs",
+    "scp_warm_rcs",
 )
 MODES = ("true", "measured", "estimated")
 
@@ -240,6 +245,27 @@ def make_controller(name: str, env, plant_model: str):
             LandingScpWarm6DofWaypointPID(vehicle, env.world),
             vehicle, env.world,
         )
+    if name == "pid_rcs":
+        from rocketsim.controllers import LandingPID, RcsWrapper
+        return RcsWrapper(LandingPID(vehicle, env.world), vehicle, env.world)
+    if name == "actuator_rcs":
+        from rocketsim.controllers import (
+            LandingActuatorAwareWaypointPID,
+            RcsWrapper,
+        )
+        return RcsWrapper(
+            LandingActuatorAwareWaypointPID(vehicle, env.world),
+            vehicle, env.world,
+        )
+    if name == "scp_warm_rcs":
+        from rocketsim.controllers import (
+            LandingScpWarm6DofWaypointPID,
+            RcsWrapper,
+        )
+        return RcsWrapper(
+            LandingScpWarm6DofWaypointPID(vehicle, env.world),
+            vehicle, env.world,
+        )
     raise ValueError(f"unknown controller: {name}")
 
 
@@ -262,11 +288,12 @@ def _run_one_episode(args):
     the worker, so episodes can run in true parallel across CPU cores.
     """
     (ep, difficulty, controller_name, mode, plant_model,
-     edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max) = args
+     edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs) = args
     env = make_landing_env(
         difficulty,
         edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
         edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
+        edf_rcs=edf_rcs,
     )
     env.reset(seed=ep)
     ctrl = make_controller(controller_name, env, plant_model)
@@ -352,17 +379,19 @@ def eval_mode(
     edf_roll_scale: float = 1.0,
     edf_vane: bool = False,
     edf_vane_torque_max: float = 0.5,
+    edf_rcs: bool = False,
 ):
     env_kwargs = dict(
         edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
         edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
+        edf_rcs=edf_rcs,
     )
     if n_workers > 1:
         from concurrent.futures import ProcessPoolExecutor
 
         args_list = [
             (ep, difficulty, controller_name, mode, plant_model,
-             edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max)
+             edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs)
             for ep in range(n)
         ]
         with ProcessPoolExecutor(max_workers=n_workers) as ex:
@@ -630,6 +659,13 @@ def main() -> int:
         default=0.5,
         help="maximum vane torque (N·m at full thrust)",
     )
+    ap.add_argument(
+        "--edf-rcs",
+        action="store_true",
+        help="enable the side-mounted canted RCS fan array "
+             "(throttle-independent roll + direct lateral force; "
+             "used by the *_rcs controllers)",
+    )
     args = ap.parse_args()
 
     difficulties = (
@@ -669,6 +705,7 @@ def main() -> int:
                     edf_roll_scale=args.edf_roll_scale,
                     edf_vane=args.edf_vane,
                     edf_vane_torque_max=args.edf_vane_torque_max,
+                    edf_rcs=args.edf_rcs,
                 )
                 print_result(mode, result, args.episodes)
                 records.append(
