@@ -23,6 +23,7 @@ import numpy as np
 from gymnasium import spaces
 
 from .. import dynamics as dyn
+from .. import quaternion as quat
 from ..dynamics import Command
 from ..vehicle import Environment, edf_testbed
 from ..scenarios import LandingScenario, calm
@@ -45,6 +46,7 @@ class LandingEnv(gym.Env):
         residual_scale: float = 0.4,
         n_stack: int = 1,
         obs_noise: float = 0.0,
+        realistic_sensors: bool = False,
         seed: int | None = None,
     ):
         super().__init__()
@@ -56,6 +58,18 @@ class LandingEnv(gym.Env):
         # out over frames. obs_noise scales the baseline measurement stds.
         self.obs_noise = obs_noise
         self.measured = None
+        # Realistic sensor suite (IMU + intermittent position fix + baro).
+        # When on, the env also exposes ``self.sensor_reading`` each step for
+        # the EKF estimator; the full-state ``self.measured`` path is left
+        # intact so the low-pass estimator / residual base PID still work.
+        self.realistic_sensors = realistic_sensors
+        if realistic_sensors:
+            from ..navigation.sensors import ImuGpsBaroConfig, RealisticSensorSuite
+
+            self.sensors = RealisticSensorSuite(ImuGpsBaroConfig())
+        else:
+            self.sensors = None
+        self.sensor_reading = None
         # Residual RL: the PID baseline produces the action; the policy only adds
         # a bounded correction (residual_scale * action). The policy thus starts
         # from PID's behavior and learns just the gust-precision it misses.
@@ -220,6 +234,17 @@ class LandingEnv(gym.Env):
         # subsequent steps don't re-translate the state.
         self._pad_shifted = False
         self.measured = self._measure()
+        if self.sensors is not None:
+            # Static initial alignment: at rest the accelerometer reads +g
+            # along world-up expressed in the body frame (the standard
+            # pre-flight leveling reference).
+            self.sensors.reset(self._rng)
+            R = quat.quat_to_rotmat(self.state[dyn.QUAT])
+            accel0 = R.T @ np.array([0.0, 0.0, self.world.gravity])
+            self.sensor_reading = self.sensors.sample(
+                self.t, accel0, self.state[dyn.OMEGA], self.state[dyn.POS],
+                self.control_dt, self._rng,
+            )
         self._prev_phi = self.scenario.potential(self.state)
         if self.residual:
             from ..controllers import LandingPID
@@ -235,6 +260,12 @@ class LandingEnv(gym.Env):
         cmd = self.action_to_command(action)
         target_gimbal = np.array([cmd.gimbal_x, cmd.gimbal_y])
         max_delta = self.vehicle.gimbal_rate_limit * self.sim_dt
+
+        # For the IMU accelerometer: the specific force over this control step
+        # is the velocity change (gravity removed below) — no force-model
+        # duplication needed.
+        vel_before = self.state[dyn.VEL].copy()
+        t_before = self.t
 
         reason = ""
         for _ in range(self.n_sub):
@@ -278,6 +309,20 @@ class LandingEnv(gym.Env):
                 break
 
         self.measured = self._measure()  # noisy measurement for obs + next-step PID
+
+        if self.sensors is not None:
+            # World acceleration over the step (incl. gravity) by finite diff;
+            # the accelerometer measures specific force = a_world + g_up,
+            # rotated into the (post-step) body frame.
+            dt_elapsed = max(self.t - t_before, self.sim_dt)
+            a_world = (self.state[dyn.VEL] - vel_before) / dt_elapsed
+            g_up = np.array([0.0, 0.0, self.world.gravity])
+            R = quat.quat_to_rotmat(self.state[dyn.QUAT])
+            accel_body = R.T @ (a_world + g_up)
+            self.sensor_reading = self.sensors.sample(
+                self.t, accel_body, self.state[dyn.OMEGA], self.state[dyn.POS],
+                dt_elapsed, self._rng,
+            )
 
         # Potential-difference shaping (Phi' - Phi): a fixed point gives ZERO
         # shaping, so hovering can't farm reward. A small step penalty actively

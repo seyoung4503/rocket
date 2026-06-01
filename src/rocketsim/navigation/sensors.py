@@ -52,3 +52,109 @@ class SensorModel:
         dq = quat.quat_normalize(np.array([1.0, a[0] / 2, a[1] / 2, a[2] / 2]))
         s[dyn.QUAT] = quat.quat_normalize(quat.quat_mult(s[dyn.QUAT], dq))
         return s
+
+
+# ---------------------------------------------------------------------------
+# Realistic sensor suite — IMU + intermittent position fix + barometer.
+#
+# Unlike SensorModel above (which measures the FULL state directly), this
+# models what a real flight computer actually has:
+#   * IMU at the control rate: body-frame specific force (accelerometer) and
+#     angular rate (gyro), each with a per-episode constant bias plus a slow
+#     random walk plus white noise.  Velocity and attitude are NOT measured —
+#     they must be reconstructed by the estimator (the whole point of the EKF).
+#   * A position fix (GPS / motion-capture / vision) at a low rate.
+#   * A barometer / range finder giving altitude at a moderate rate.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ImuGpsBaroConfig:
+    accel_noise: float = 0.25  # m/s^2, white noise std on specific force
+    gyro_noise: float = 0.02  # rad/s, white noise std on angular rate
+    accel_bias_std: float = 0.15  # m/s^2, per-episode constant accel bias
+    gyro_bias_std: float = 0.015  # rad/s, per-episode constant gyro bias
+    accel_bias_walk: float = 0.02  # m/s^2 per sqrt(s) bias random walk
+    gyro_bias_walk: float = 0.002  # rad/s per sqrt(s)
+    gps_noise: float = 0.10  # m, position-fix std (per axis)
+    gps_hz: float = 5.0  # position-fix rate
+    baro_noise: float = 0.12  # m, altitude std
+    baro_hz: float = 10.0  # altitude rate
+
+
+@dataclass
+class SensorReading:
+    """One control-step bundle of what the flight computer can observe."""
+
+    accel_body: np.ndarray  # (3,) specific force, body frame (m/s^2)
+    gyro_body: np.ndarray  # (3,) angular rate, body frame (rad/s)
+    gps_pos: np.ndarray | None  # (3,) world position fix, or None this step
+    baro_alt: float | None  # altitude, or None this step
+    dt: float
+
+
+class RealisticSensorSuite:
+    """Turn the true state + true world acceleration into realistic readings.
+
+    The env feeds the *clean* specific force / angular rate / position each
+    control step (the accelerometer specific force is obtained from the
+    velocity finite-difference + gravity, so no force-model duplication).
+    This class adds bias + noise and gates the GPS / baro by their rates.
+    """
+
+    def __init__(self, config: ImuGpsBaroConfig | None = None):
+        self.config = config or ImuGpsBaroConfig()
+        self.accel_bias = np.zeros(3)
+        self.gyro_bias = np.zeros(3)
+        self._last_gps_t = -np.inf
+        self._last_baro_t = -np.inf
+
+    def reset(self, rng: np.random.Generator) -> None:
+        c = self.config
+        self.accel_bias = rng.normal(0.0, c.accel_bias_std, 3)
+        self.gyro_bias = rng.normal(0.0, c.gyro_bias_std, 3)
+        self._last_gps_t = -np.inf
+        self._last_baro_t = -np.inf
+
+    def sample(
+        self,
+        t: float,
+        accel_body_true: np.ndarray,
+        gyro_body_true: np.ndarray,
+        pos_true: np.ndarray,
+        dt: float,
+        rng: np.random.Generator,
+    ) -> SensorReading:
+        c = self.config
+        # Bias random walk (per sqrt(dt)).
+        sdt = np.sqrt(max(dt, 1e-6))
+        self.accel_bias = self.accel_bias + rng.normal(0.0, c.accel_bias_walk * sdt, 3)
+        self.gyro_bias = self.gyro_bias + rng.normal(0.0, c.gyro_bias_walk * sdt, 3)
+
+        accel = (
+            np.asarray(accel_body_true, dtype=float)
+            + self.accel_bias
+            + rng.normal(0.0, c.accel_noise, 3)
+        )
+        gyro = (
+            np.asarray(gyro_body_true, dtype=float)
+            + self.gyro_bias
+            + rng.normal(0.0, c.gyro_noise, 3)
+        )
+
+        gps_pos = None
+        if t - self._last_gps_t >= 1.0 / c.gps_hz - 1e-9:
+            self._last_gps_t = t
+            gps_pos = np.asarray(pos_true, dtype=float) + rng.normal(
+                0.0, c.gps_noise, 3
+            )
+
+        baro_alt = None
+        if t - self._last_baro_t >= 1.0 / c.baro_hz - 1e-9:
+            self._last_baro_t = t
+            baro_alt = float(pos_true[2] + rng.normal(0.0, c.baro_noise))
+
+        return SensorReading(
+            accel_body=accel, gyro_body=gyro, gps_pos=gps_pos,
+            baro_alt=baro_alt, dt=dt,
+        )

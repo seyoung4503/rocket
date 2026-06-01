@@ -280,6 +280,24 @@ def summarize_touchdown(env):
     }
 
 
+def _build_estimator(env, estimator_kind: str):
+    """Construct the navigation estimator + its initial estimate.
+
+    Returns (estimator, initial_estimate, is_ekf).  The EKF path consumes the
+    realistic IMU/GPS/baro sensor bundle; the low-pass path filters the
+    full-state measurement.
+    """
+    if estimator_kind == "ekf":
+        from rocketsim.navigation.ekf import EkfStateEstimator
+
+        est_obj = EkfStateEstimator(mass=env.base.mass)
+        return est_obj, est_obj.reset(env.sensor_reading), True
+    est_obj = LowPassStateEstimator(
+        LowPassEstimatorConfig.for_obs_noise(getattr(env, "obs_noise", 0.0))
+    )
+    return est_obj, est_obj.reset(env.measured), False
+
+
 def _run_one_episode(args):
     """Top-level worker function for ProcessPoolExecutor (must be picklable).
 
@@ -288,35 +306,36 @@ def _run_one_episode(args):
     the worker, so episodes can run in true parallel across CPU cores.
     """
     (ep, difficulty, controller_name, mode, plant_model,
-     edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs) = args
+     edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs,
+     estimator_kind) = args
     env = make_landing_env(
         difficulty,
         edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
         edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
         edf_rcs=edf_rcs,
+        realistic_sensors=(estimator_kind == "ekf"),
     )
     env.reset(seed=ep)
     ctrl = make_controller(controller_name, env, plant_model)
-    estimator = LowPassStateEstimator(
-        LowPassEstimatorConfig.for_obs_noise(getattr(env, "obs_noise", 0.0))
-    )
-    est = estimator.reset(env.measured)
+    estimator, est, is_ekf = _build_estimator(env, estimator_kind)
 
     done = False
     ep_energy = 0.0
     while not done:
-        if mode == "true":
+        if is_ekf or mode == "estimated":
+            ctrl_state = est  # EKF path always flies on the estimate
+        elif mode == "true":
             ctrl_state = env.state
         elif mode == "measured":
             ctrl_state = env.measured
-        elif mode == "estimated":
-            ctrl_state = est
         else:
             raise ValueError(f"unknown mode: {mode}")
         cmd = ctrl(env.t, ctrl_state)
         ep_energy += cmd.throttle * env.control_dt
         _, _, term, trunc, info = env.step(env.command_to_action(cmd))
-        if mode == "estimated":
+        if is_ekf:
+            est = estimator.update(env.sensor_reading)
+        elif mode == "estimated":
             est = estimator.update(env.measured, env.control_dt)
         done = term or trunc
 
@@ -380,18 +399,21 @@ def eval_mode(
     edf_vane: bool = False,
     edf_vane_torque_max: float = 0.5,
     edf_rcs: bool = False,
+    estimator_kind: str = "lowpass",
 ):
     env_kwargs = dict(
         edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
         edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
         edf_rcs=edf_rcs,
+        realistic_sensors=(estimator_kind == "ekf"),
     )
     if n_workers > 1:
         from concurrent.futures import ProcessPoolExecutor
 
         args_list = [
             (ep, difficulty, controller_name, mode, plant_model,
-             edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs)
+             edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs,
+             estimator_kind)
             for ep in range(n)
         ]
         with ProcessPoolExecutor(max_workers=n_workers) as ex:
@@ -413,27 +435,26 @@ def eval_mode(
         ctrl = make_controller(controller_name, env, plant_model)
         # Adaptive estimator: filter strength scales with input noise so
         # clean inputs (hard, obs_noise=0) aren't unnecessarily lagged.
-        estimator = LowPassStateEstimator(
-            LowPassEstimatorConfig.for_obs_noise(getattr(env, "obs_noise", 0.0))
-        )
-        est = estimator.reset(env.measured)
+        estimator, est, is_ekf = _build_estimator(env, estimator_kind)
 
         done = False
         ep_energy = 0.0
         while not done:
-            if mode == "true":
+            if is_ekf or mode == "estimated":
+                ctrl_state = est
+            elif mode == "true":
                 ctrl_state = env.state
             elif mode == "measured":
                 ctrl_state = env.measured
-            elif mode == "estimated":
-                ctrl_state = est
             else:
                 raise ValueError(f"unknown mode: {mode}")
 
             cmd = ctrl(env.t, ctrl_state)
             ep_energy += cmd.throttle * env.control_dt
             _, _, term, trunc, info = env.step(env.command_to_action(cmd))
-            if mode == "estimated":
+            if is_ekf:
+                est = estimator.update(env.sensor_reading)
+            elif mode == "estimated":
                 est = estimator.update(env.measured, env.control_dt)
             done = term or trunc
 
@@ -666,6 +687,14 @@ def main() -> int:
              "(throttle-independent roll + direct lateral force; "
              "used by the *_rcs controllers)",
     )
+    ap.add_argument(
+        "--estimator",
+        choices=("lowpass", "ekf"),
+        default="lowpass",
+        help="navigation estimator: 'lowpass' filters the full-state "
+             "measurement (idealized); 'ekf' fuses a realistic IMU + "
+             "intermittent position fix + barometer (forces realistic sensors)",
+    )
     args = ap.parse_args()
 
     difficulties = (
@@ -706,6 +735,7 @@ def main() -> int:
                     edf_vane=args.edf_vane,
                     edf_vane_torque_max=args.edf_vane_torque_max,
                     edf_rcs=args.edf_rcs,
+                    estimator_kind=args.estimator,
                 )
                 print_result(mode, result, args.episodes)
                 records.append(
