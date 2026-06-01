@@ -90,6 +90,7 @@ CONTROLLERS = (
     # control via Command.roll_cmd (consumed by edf_vane_torque_max).
     "pid_roll",
     "actuator_roll",
+    "actuator_roll_tuned",
     "scp_warm_roll",
 )
 MODES = ("true", "measured", "estimated")
@@ -204,6 +205,31 @@ def make_controller(name: str, env, plant_model: str):
         return RollPIDWrapper(
             LandingActuatorAwareWaypointPID(vehicle, env.world),
             vehicle, env.world,
+        )
+    if name == "actuator_roll_tuned":
+        # Best params from joint actuator+roll tuning (Optuna trial,
+        # .tuning/actuator_roll.db, 2026-06-01) run with --edf-roll
+        # --edf-vane.  n=20 tuning showed worst-case 50 % (divert_hard)
+        # vs the untuned actuator_roll baseline's 44 % -- this controller
+        # exists so n=50 verification can confirm.
+        from rocketsim.controllers import (
+            LandingActuatorAwareWaypointPID,
+            RollPIDWrapper,
+        )
+        inner = LandingActuatorAwareWaypointPID(
+            vehicle, env.world,
+            slew_factor=0.356485,
+            slack_weight=29.539559,
+            q_pos_xy=1.073348,
+            q_final_pos_xy=100.965930,
+            xy_ref_alpha=0.414014,
+            lookahead=13,
+        )
+        return RollPIDWrapper(
+            inner, vehicle, env.world,
+            kp_roll=1.000273,
+            kd_roll=0.473556,
+            ki_roll=4.045720,
         )
     if name == "scp_warm_roll":
         from rocketsim.controllers import (
