@@ -669,4 +669,16 @@ GNC 갭 1순위 구현. full-state 직접측정 → **현실 센서**(body IMU s
 
 자료: `docs/2026-06-01_1949_v1_realistic_sensors_ekf.md`.
 
+## 2026-06-01 21:09 (KST) — 결합 EKF(MEKF) + 자력계: 0% 붕괴 회복
+
+cascaded EKF 의 짐벌-자세-오염을 **15-state 결합 error-state EKF**[δp,δv,δθ,δbg,δba]로 해결. 가속도계는 propagate 만, **자세는 GPS·자력계 잔차로 보정**(공분산 cross-term) → 짐벌이 가속도계 속여도 자세 안 끌림. **자력계** 추가로 heading(roll-about-z) 관측. eval `--estimator mekf`. 단위테스트 3개.
+
+**n=30** (actuator_rcs, 이상화→cascaded→**결합**): calm 100→3→**97**, moderate 100→3→**87**, hard 87→0→**43**, spin 100→3→**93**, divert 100→0→**0**, divert_hard 87→0→**10**. 추적: att 6-18°→**1.5°**, pos 0.3-0.8→**0.1m**.
+
+**divert 만 0% 잔존**: crash_tilt 25/30. 원인 = divert 가 *pad-relative POS 를 10m 순간이동*으로 구현 → GPS 한 샘플 10m 점프 → 결합 MEKF 가 위치잔차를 자세오차로 일부 귀속 → 오염. **EKF 실패 아니라 시나리오 artifact** (현실 divert 는 타겟이 옮겨지지 vehicle 텔레포트 아님). 수정=divert 를 타겟 shift 로 재모델링(env, 후속).
+
+**의미**: "Navigation 병목" 유지하되, **정통 추정기면 현실 센서서도 대부분 회복**(0→43-97%) 입증. 다음: divert 재모델링, MEKF 튜닝/속도센서. 이제부터 성능은 mekf 와 함께 측정.
+
+자료: `docs/2026-06-01_2109_v1_coupled_mekf.md`.
+
 <!-- 새 항목은 이 줄 위에 추가 -->
