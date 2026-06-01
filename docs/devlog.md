@@ -681,4 +681,12 @@ cascaded EKF 의 짐벌-자세-오염을 **15-state 결합 error-state EKF**[δp
 
 자료: `docs/2026-06-01_2109_v1_coupled_mekf.md`.
 
+## 2026-06-02 — divert 를 target-shift 로 수정: MEKF divert 회복
+
+이전 세션 MEKF 의 divert 0%/divert_hard 10% 잔존 문제 해결. 원인은 divert 가 pad-relative 위치를 텔레포트하는 구현 → GPS 한 샘플 10m 점프 → 결합 EKF 가 자세오차로 오해. **수정**: 텔레포트 누적량 `_pad_shift_accum` 추적 → GPS 엔 연속 위치(state+accum), EKF 추정치는 컨트롤러로 줄 때 pad-relative(POS−accum) 변환. 즉 점프를 센서경로에서 컨트롤러 setpoint(목표 이동)로 이전. lowpass/true/measured 경로 불변(회귀 0).
+
+**n=30 결과**: divert **0→67%**, divert_hard **10→47%**. 최종 MEKF(현실 센서) 성적: calm 97 / moderate 87 / hard 43 / divert 67 / divert_hard 47 / spin 93. (이상화 lowpass 87-100 대비 hard·divert_hard 가 갭 — 추정 정밀도 한계, 튜닝/속도센서 여지.)
+
+자료: `docs/2026-06-01_2109_v1_coupled_mekf.md` §4 갱신.
+
 <!-- 새 항목은 이 줄 위에 추가 -->
