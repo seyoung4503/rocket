@@ -657,4 +657,16 @@ worst-case **44 → 72% (+28pp)**, *튜닝 없이 / 자세보조 OFF*. hard·div
 
 자료 갱신: `docs/2026-06-01_1635_v1_rcs_fan_array.md` §6.
 
+## 2026-06-01 19:49 (KST) — 현실적 센서 + EKF: 90% → 0% (Navigation 이 진짜 병목)
+
+GNC 갭 1순위 구현. full-state 직접측정 → **현실 센서**(body IMU specific force+gyro, bias+walk+noise / GPS 5Hz / baro 10Hz; velocity·attitude 직접측정 안 함) + **EkfStateEstimator**(cascaded: Mahony AHRS + 자이로bias추정 + pos/vel KF + thrust from accel_z). env `realistic_sensors=True`, eval `--estimator ekf`. 가속도계는 속도 유한차분+중력으로 계산. 단위테스트 4개.
+
+**n=30 재측정** (actuator_rcs, `--edf-roll --edf-rcs`): lowpass(이상화) vs ekf(현실) — calm 100→3, moderate 100→3, hard 87→0, divert 100→0, divert_hard 87→0, spin 100→3. **전면 붕괴.**
+
+**진단**: (1) soft-landing 스펙(hspeed<0.5, offset<0.5, tilt<8°)이 EKF 추정오차(vel~0.4-0.8, pos~0.3-1.2m)와 맞먹음 → calm 도 위치/속도 스펙 초과(tilt 은 OK). (2) hard 는 자세 발산까지: **TVC 짐벌이 specific force 방향을 기울여 가속도계 leveling 오염**(크기 gating 으론 못 막음), 폐루프 발산. (3) heading(roll-about-z) 가속도계로 미관측 → magnetometer 필요.
+
+**의미**: 18→90% *모든* 진전이 **완벽한 상태 지식 가정** 하였음 입증. Navigation 이 비행컴퓨터 완성의 진짜 병목. **다음**: 결합 MEKF(자이로bias를 위치잔차로 관측) + magnetometer + 속도센서. 멀티데이 Navigation 본체.
+
+자료: `docs/2026-06-01_1949_v1_realistic_sensors_ekf.md`.
+
 <!-- 새 항목은 이 줄 위에 추가 -->
