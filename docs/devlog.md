@@ -608,4 +608,23 @@ Step 1 → Step 2 **hard +8pp, noisy +6pp**. 모든 landed_fail 카테고리에�
 
 자료: `docs/2026-05-29_2203_v1_scp_full_results.md` (raw), `docs/2026-05-29_2212_v1_scp_full_analysis.md`, `docs/2026-05-29_2222_v1_edf_roll_implementation.md`.
 
+## 2026-06-01 14:38 (KST) — Roll-PID 자동 튜닝: worst-case 44% → 50%
+
+핸드오프 백로그 #1 quick win 실행. `actuator` MPC 6 knobs + `RollPIDWrapper` 3 gains (kp/kd/ki_roll) 를 *합동* Optuna 탐색 (`actuator_roll` 타겟 신규). 핵심 인프라 추가: `tune_controller.py` 의 episode 러너에 **EDF 물리 토글** (`--edf-roll --edf-vane ...`) — 안 켜면 cliff 없는 *이상화 시뮬* 을 튜닝하게 되어 roll 채널이 무의미. `tune_controller.py` 는 미머지 PR #3(`automated-tuning`) 에서 가져옴 (roll wrapper 가 있는 PR #4 기반 브랜치 `roll-pid-autotuning` 에서 작업 → 두 인프라 합류 필요).
+
+**Sweep**: 40 trials × 20 ep × {hard,noisy,divert,divert_hard,spin}, `--edf-roll --edf-vane`. objective = mean + 2·min.
+
+**n=50 검증** (진짜 EDF, baseline `actuator_roll` vs `actuator_roll_tuned`):
+
+| | hard | noisy | divert | divert_hard ★ | spin |
+|---|---|---|---|---|---|
+| baseline | 48% | 80% | 86% | **44%** | 98% |
+| tuned | 48% | 78% | **100%** | **50%** | 96% |
+
+worst-case **44 → 50%** (+6pp), divert **86 → 100%** 동반 상승. noisy/spin -2pp 는 n=50 노이즈 (±1 ep). 튜닝 방향: slew_factor↓(0.36, 보수적) + q_final_pos_xy↑(101) + roll ki↑(4.0). divert_hard 병목이 *roll 이 아니라 위치/속도 trade-off* 임을 시사.
+
+**계속 갈 길**: HoverPID 게인 튜닝 (모든 wrapper 공통), scp_warm_tuned + roll 18-param 합체, divert_hard 위치/속도 병목 전용 진단.
+
+자료: `docs/2026-06-01_1438_v1_roll_pid_autotuning.md`.
+
 <!-- 새 항목은 이 줄 위에 추가 -->
