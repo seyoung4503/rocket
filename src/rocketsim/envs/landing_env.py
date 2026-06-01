@@ -241,9 +241,10 @@ class LandingEnv(gym.Env):
             self.sensors.reset(self._rng)
             R = quat.quat_to_rotmat(self.state[dyn.QUAT])
             accel0 = R.T @ np.array([0.0, 0.0, self.world.gravity])
+            mag_ref = np.asarray(self.sensors.config.mag_ref, dtype=float)
             self.sensor_reading = self.sensors.sample(
                 self.t, accel0, self.state[dyn.OMEGA], self.state[dyn.POS],
-                self.control_dt, self._rng,
+                self.control_dt, self._rng, mag_body_true=R.T @ mag_ref,
             )
         self._prev_phi = self.scenario.potential(self.state)
         if self.residual:
@@ -319,9 +320,10 @@ class LandingEnv(gym.Env):
             g_up = np.array([0.0, 0.0, self.world.gravity])
             R = quat.quat_to_rotmat(self.state[dyn.QUAT])
             accel_body = R.T @ (a_world + g_up)
+            mag_ref = np.asarray(self.sensors.config.mag_ref, dtype=float)
             self.sensor_reading = self.sensors.sample(
                 self.t, accel_body, self.state[dyn.OMEGA], self.state[dyn.POS],
-                dt_elapsed, self._rng,
+                dt_elapsed, self._rng, mag_body_true=R.T @ mag_ref,
             )
 
         # Potential-difference shaping (Phi' - Phi): a fixed point gives ZERO

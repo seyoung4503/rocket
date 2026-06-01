@@ -80,6 +80,10 @@ class ImuGpsBaroConfig:
     gps_hz: float = 5.0  # position-fix rate
     baro_noise: float = 0.12  # m, altitude std
     baro_hz: float = 10.0  # altitude rate
+    mag_noise: float = 0.03  # unit-vector std on the magnetometer reading
+    # World-frame reference field direction the magnetometer points at
+    # ("north", with a bit of dip), used to observe heading.
+    mag_ref: tuple = (1.0, 0.0, 0.0)
 
 
 @dataclass
@@ -91,6 +95,7 @@ class SensorReading:
     gps_pos: np.ndarray | None  # (3,) world position fix, or None this step
     baro_alt: float | None  # altitude, or None this step
     dt: float
+    mag_body: np.ndarray | None = None  # (3,) unit mag-field dir in body
 
 
 class RealisticSensorSuite:
@@ -124,6 +129,7 @@ class RealisticSensorSuite:
         pos_true: np.ndarray,
         dt: float,
         rng: np.random.Generator,
+        mag_body_true: np.ndarray | None = None,
     ) -> SensorReading:
         c = self.config
         # Bias random walk (per sqrt(dt)).
@@ -154,7 +160,13 @@ class RealisticSensorSuite:
             self._last_baro_t = t
             baro_alt = float(pos_true[2] + rng.normal(0.0, c.baro_noise))
 
+        mag = None
+        if mag_body_true is not None:
+            m = np.asarray(mag_body_true, dtype=float)
+            m = m + rng.normal(0.0, c.mag_noise, 3)
+            mag = m / (np.linalg.norm(m) + 1e-12)
+
         return SensorReading(
             accel_body=accel, gyro_body=gyro, gps_pos=gps_pos,
-            baro_alt=baro_alt, dt=dt,
+            baro_alt=baro_alt, dt=dt, mag_body=mag,
         )

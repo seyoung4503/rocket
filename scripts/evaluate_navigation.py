@@ -292,6 +292,11 @@ def _build_estimator(env, estimator_kind: str):
 
         est_obj = EkfStateEstimator(mass=env.base.mass)
         return est_obj, est_obj.reset(env.sensor_reading), True
+    if estimator_kind == "mekf":
+        from rocketsim.navigation.mekf import CoupledEkfStateEstimator
+
+        est_obj = CoupledEkfStateEstimator(mass=env.base.mass)
+        return est_obj, est_obj.reset(env.sensor_reading), True
     est_obj = LowPassStateEstimator(
         LowPassEstimatorConfig.for_obs_noise(getattr(env, "obs_noise", 0.0))
     )
@@ -313,7 +318,7 @@ def _run_one_episode(args):
         edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
         edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
         edf_rcs=edf_rcs,
-        realistic_sensors=(estimator_kind == "ekf"),
+        realistic_sensors=(estimator_kind in ("ekf", "mekf")),
     )
     env.reset(seed=ep)
     ctrl = make_controller(controller_name, env, plant_model)
@@ -405,7 +410,7 @@ def eval_mode(
         edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
         edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
         edf_rcs=edf_rcs,
-        realistic_sensors=(estimator_kind == "ekf"),
+        realistic_sensors=(estimator_kind in ("ekf", "mekf")),
     )
     if n_workers > 1:
         from concurrent.futures import ProcessPoolExecutor
@@ -689,9 +694,9 @@ def main() -> int:
     )
     ap.add_argument(
         "--estimator",
-        choices=("lowpass", "ekf"),
+        choices=("lowpass", "ekf", "mekf"),
         default="lowpass",
-        help="navigation estimator: 'lowpass' filters the full-state "
+        help="navigation estimator: 'lowpass'=full-state (idealized); 'ekf'=cascaded; 'mekf'=coupled error-state EKF. realistic sensors auto-enabled for ekf/mekf. (legacy help: filters the full-state "
              "measurement (idealized); 'ekf' fuses a realistic IMU + "
              "intermittent position fix + barometer (forces realistic sensors)",
     )

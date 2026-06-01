@@ -1,4 +1,5 @@
 from .ekf import EkfStateEstimator
+from .mekf import CoupledEkfStateEstimator
 from .estimator import LowPassEstimatorConfig, LowPassStateEstimator
 from .sensors import (
     ImuGpsBaroConfig,
@@ -12,6 +13,7 @@ __all__ = [
     "LowPassEstimatorConfig",
     "LowPassStateEstimator",
     "EkfStateEstimator",
+    "CoupledEkfStateEstimator",
     "SensorNoise",
     "SensorModel",
     "ImuGpsBaroConfig",
