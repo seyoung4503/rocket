@@ -307,6 +307,7 @@ def make_landing_env(
     rcs_cant_deg: float = 20.0,
     rcs_fan_max: float = 3.0,
     rcs_reversible: bool = True,
+    rcs_array_mass: float = 0.4,
     **kwargs,
 ) -> LandingEnv:
     """Factory: difficulty in
@@ -376,11 +377,36 @@ def make_landing_env(
         from ..vehicle import make_canted_quad
 
         pos, dirs = make_canted_quad(radius=rcs_radius, cant_deg=rcs_cant_deg)
-        for v in (env.base, env.vehicle):
+        # Mass penalty: the booms+fans+ESCs are NOT free.  Model the array
+        # as point masses at the fan positions, adding both mass (lowers
+        # T/W) and rotational inertia (parallel axis, Σ m·r²).  Symmetric
+        # placement means no CG shift and zero products of inertia, so we
+        # add only the diagonal.  rcs_array_mass=0 recovers the idealized
+        # "free authority" model.
+        if rcs_array_mass > 0.0:
+            n = len(pos)
+            m_fan = rcs_array_mass / n
+            x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+            d_inertia = np.diag(
+                [
+                    float(np.sum(m_fan * (y * y + z * z))),  # I_xx
+                    float(np.sum(m_fan * (x * x + z * z))),  # I_yy
+                    float(np.sum(m_fan * (x * x + y * y))),  # I_zz
+                ]
+            )
+        # env.vehicle IS env.base before the first reset, so dedupe to
+        # avoid adding the mass twice (the increment is not idempotent).
+        vehicles = [env.base]
+        if env.vehicle is not env.base:
+            vehicles.append(env.vehicle)
+        for v in vehicles:
             v.rcs_fan_positions = pos
             v.rcs_fan_dirs = dirs
             v.rcs_fan_max = float(rcs_fan_max)
             v.rcs_reversible = bool(rcs_reversible)
-            v._build_rcs_allocation()
+            if rcs_array_mass > 0.0:
+                v.mass = v.mass + float(rcs_array_mass)
+                v.inertia = np.asarray(v.inertia, dtype=float) + d_inertia
+            v.__post_init__()  # refresh inertia_inv + rebuild rcs_B
         env._enable_rcs_action()
     return env
