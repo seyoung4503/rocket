@@ -88,6 +88,14 @@ class LandingEnv(gym.Env):
         # (Vehicle.edf_vane_torque_max); when the vane is disabled the
         # value is ignored, so 4-dim works on vanilla EDFs too.
         self.action_space = spaces.Box(-1.0, 1.0, shape=(4,), dtype=np.float32)
+        # RCS fan-array action channels are added (action dim 4 -> 9) only
+        # when make_landing_env(edf_rcs=True) calls _enable_rcs_action.
+        # The extra channels carry the desired RCS wrench, normalized by
+        # these reference scales so the [-1,1] Box round-trips physical
+        # units losslessly within the array's authority.
+        self.rcs_enabled = False
+        self.rcs_force_ref = 12.0  # N  (loose upper bound on lateral authority)
+        self.rcs_torque_ref = 2.0  # N·m (loose upper bound on roll authority)
         high = np.full(13 * self.n_stack, np.inf, dtype=np.float32)
         self.observation_space = spaces.Box(-high, high, dtype=np.float32)
 
@@ -147,6 +155,12 @@ class LandingEnv(gym.Env):
         self._frames = deque([raw] * self.n_stack, maxlen=self.n_stack)
         return np.concatenate(list(self._frames)).astype(np.float32)
 
+    def _enable_rcs_action(self) -> None:
+        """Switch the action space to 9-dim so the RCS wrench channels
+        round-trip through action_to_command / command_to_action."""
+        self.rcs_enabled = True
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(9,), dtype=np.float32)
+
     def action_to_command(self, action: np.ndarray) -> Command:
         a = np.clip(action, -1.0, 1.0)
         throttle = float((a[0] + 1.0) / 2.0)
@@ -156,8 +170,19 @@ class LandingEnv(gym.Env):
         # 3-element actions (e.g. from RL models trained before vane
         # support) default to roll 0 so they still work.
         roll_cmd = float(a[3]) if a.shape[0] > 3 else 0.0
+        # Channels 4..8 are the RCS wrench, de-normalized back to physical
+        # units.  Absent (short action) -> zero, so non-RCS envs are
+        # unaffected and the array is a no-op.
+        f, m = self.rcs_force_ref, self.rcs_torque_ref
+        rcs_fx = float(a[4] * f) if a.shape[0] > 4 else 0.0
+        rcs_fy = float(a[5] * f) if a.shape[0] > 5 else 0.0
+        rcs_mz = float(a[6] * m) if a.shape[0] > 6 else 0.0
+        rcs_mx = float(a[7] * m) if a.shape[0] > 7 else 0.0
+        rcs_my = float(a[8] * m) if a.shape[0] > 8 else 0.0
         return Command(
-            throttle=throttle, gimbal_x=gx, gimbal_y=gy, roll_cmd=roll_cmd
+            throttle=throttle, gimbal_x=gx, gimbal_y=gy, roll_cmd=roll_cmd,
+            rcs_fx=rcs_fx, rcs_fy=rcs_fy, rcs_mz=rcs_mz,
+            rcs_mx=rcs_mx, rcs_my=rcs_my,
         )
 
     def command_to_action(self, cmd: Command) -> np.ndarray:
@@ -166,8 +191,19 @@ class LandingEnv(gym.Env):
         a1 = cmd.gimbal_x / self.base.gimbal_limit
         a2 = cmd.gimbal_y / self.base.gimbal_limit
         a3 = float(cmd.roll_cmd)
+        if not self.rcs_enabled:
+            return np.clip(
+                np.array([a0, a1, a2, a3], dtype=np.float32), -1.0, 1.0
+            )
+        f, m = self.rcs_force_ref, self.rcs_torque_ref
         return np.clip(
-            np.array([a0, a1, a2, a3], dtype=np.float32), -1.0, 1.0
+            np.array(
+                [a0, a1, a2, a3,
+                 cmd.rcs_fx / f, cmd.rcs_fy / f,
+                 cmd.rcs_mz / m, cmd.rcs_mx / m, cmd.rcs_my / m],
+                dtype=np.float32,
+            ),
+            -1.0, 1.0,
         )
 
     # --- gym API ------------------------------------------------------------
@@ -209,6 +245,11 @@ class LandingEnv(gym.Env):
                 self._prev_gimbal[0],
                 self._prev_gimbal[1],
                 cmd.roll_cmd,
+                cmd.rcs_fx,
+                cmd.rcs_fy,
+                cmd.rcs_mz,
+                cmd.rcs_mx,
+                cmd.rcs_my,
             ])
 
             wind, fext = self.disturbance.step(self.t, self.sim_dt, self._rng)
@@ -261,6 +302,11 @@ def make_landing_env(
     edf_roll_scale: float = 1.0,
     edf_vane: bool = False,
     edf_vane_torque_max: float = 0.5,
+    edf_rcs: bool = False,
+    rcs_radius: float = 0.12,
+    rcs_cant_deg: float = 20.0,
+    rcs_fan_max: float = 3.0,
+    rcs_reversible: bool = True,
     **kwargs,
 ) -> LandingEnv:
     """Factory: difficulty in
@@ -321,4 +367,20 @@ def make_landing_env(
         # in body-z when the controller drives Command.roll_cmd.
         for v in (env.base, env.vehicle):
             v.edf_vane_torque_max = float(edf_vane_torque_max)
+    if edf_rcs:
+        # Fit the side-mounted canted RCS fan ring (throttle-independent
+        # roll + direct lateral force).  Geometry lives on the vehicle;
+        # the env switches to a 9-dim action so the wrench channels
+        # round-trip.  sample_vehicle deepcopies base + re-runs
+        # __post_init__, so the array survives reset().
+        from ..vehicle import make_canted_quad
+
+        pos, dirs = make_canted_quad(radius=rcs_radius, cant_deg=rcs_cant_deg)
+        for v in (env.base, env.vehicle):
+            v.rcs_fan_positions = pos
+            v.rcs_fan_dirs = dirs
+            v.rcs_fan_max = float(rcs_fan_max)
+            v.rcs_reversible = bool(rcs_reversible)
+            v._build_rcs_allocation()
+        env._enable_rcs_action()
     return env
