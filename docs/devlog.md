@@ -627,4 +627,26 @@ worst-case **44 → 50%** (+6pp), divert **86 → 100%** 동반 상승. noisy/sp
 
 자료: `docs/2026-06-01_1438_v1_roll_pid_autotuning.md`.
 
+## 2026-06-01 16:35 (KST) — 캔트 RCS 팬 어레이: worst-case 44% → 72%
+
+**하드웨어 설계 논의 → 구현.** "roll 용 옆면 미니팬이 RCS·자세제어도 겸하면?" 발상에서 출발. 분석: 팬 4개 = wrench 4 DOF 라 Fx,Fy,Mz,Mx,My 전부 독립은 불가. 캔트 쿼드가 {Fx,Fy,Mz} 강하게 + {Mx,My} 약하게 도달 — 사용자 우선순위와 일치. 진짜 가치는 **roll 권한을 메인추력에서 분리 + 기울이지 않는 직접 측방향 병진** (vane 은 권한∝추력 + 측방향은 tilt 경유).
+
+**모델**: `make_canted_quad()` 로 붐 4개(접선+축캔트) → 배분행렬 B(6×4) 사전계산. `state_derivative` 가 desired wrench 를 pinv 분배 + 팬당 clamp → 권한한계/커플링이 물리적으로 emerge. 스로틀 독립. 기본 권한: 측방향 5.6N(0.23g), roll 1.35N·m, Fx 누출 거의 0. `RcsWrapper`: roll PID→mz + 수평 PD→fx/fy(body 회전) + 자세보조(옵션, 기본 OFF). env `edf_rcs=True`→9-dim action. 단위테스트 7개 추가(총 18 통과).
+
+**n=50 검증** (같은 edf_roll 외란, `--edf-roll --edf-vane --edf-rcs`):
+
+| | hard | noisy | divert | divert_hard ★ | spin | worst |
+|---|---|---|---|---|---|---|
+| vane (actuator_roll) | 48 | 80 | 86 | 44 | 98 | **44** |
+| vane tuned | 48 | 78 | 100 | 50 | 96 | 50 |
+| **RCS (actuator_rcs)** | **78** | 84 | 98 | **72** | 100 | **72** |
+
+worst-case **44 → 72% (+28pp)**, *튜닝 없이 / 자세보조 OFF*. hard·divert_hard 폭증 = **위치 스트레스 시나리오** → "직접 측방향 병진이 진짜 병목(위치/속도)을 정조준"한 가설 입증. divert_hard 에서 crash 0 (50/50 지면도달, vane 은 crash_tilt 4).
+
+**Caveat**: 팬 어레이의 *권한* 만 모델, *질량/관성 페널티* 미반영(어레이가 "공짜 질량" 가정). RCS 도 아직 튜닝 전 → 헤드룸 있음.
+
+**계속 갈 길**: RCS 게인 자동튜닝(72→80%+ 예상), 자세보조 ON 실험, 질량 페널티 모델, scp_warm_rcs.
+
+자료: `docs/2026-06-01_1635_v1_rcs_fan_array.md`.
+
 <!-- 새 항목은 이 줄 위에 추가 -->
