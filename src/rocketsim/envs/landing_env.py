@@ -62,6 +62,14 @@ class LandingEnv(gym.Env):
         # When on, the env also exposes ``self.sensor_reading`` each step for
         # the EKF estimator; the full-state ``self.measured`` path is left
         # intact so the low-pass estimator / residual base PID still work.
+        # Divert is implemented as a re-origin of the (pad-relative) stored
+        # position.  That teleports the position *coordinate*, which a
+        # model-based estimator (EKF) cannot reconcile.  We accumulate the
+        # total teleport here so the GPS sensor can be fed the *continuous*
+        # (un-teleported) position — moving the divert discontinuity out of
+        # the sensor/estimator path and into the controller's setpoint
+        # (where it belongs: the target moved, the vehicle didn't teleport).
+        self._pad_shift_accum = np.zeros(3)
         self.realistic_sensors = realistic_sensors
         if realistic_sensors:
             from ..navigation.sensors import ImuGpsBaroConfig, RealisticSensorSuite
@@ -233,6 +241,7 @@ class LandingEnv(gym.Env):
         # Divert one-shot guard. Set True after the pad-shift event fires so
         # subsequent steps don't re-translate the state.
         self._pad_shifted = False
+        self._pad_shift_accum = np.zeros(3)
         self.measured = self._measure()
         if self.sensors is not None:
             # Static initial alignment: at rest the accelerometer reads +g
@@ -243,7 +252,8 @@ class LandingEnv(gym.Env):
             accel0 = R.T @ np.array([0.0, 0.0, self.world.gravity])
             mag_ref = np.asarray(self.sensors.config.mag_ref, dtype=float)
             self.sensor_reading = self.sensors.sample(
-                self.t, accel0, self.state[dyn.OMEGA], self.state[dyn.POS],
+                self.t, accel0, self.state[dyn.OMEGA],
+                self.state[dyn.POS] + self._pad_shift_accum,
                 self.control_dt, self._rng, mag_body_true=R.T @ mag_ref,
             )
         self._prev_phi = self.scenario.potential(self.state)
@@ -301,9 +311,11 @@ class LandingEnv(gym.Env):
                 and not self._pad_shifted
                 and prev_t < shift_t <= self.t
             ):
-                self.state[dyn.POS][:2] -= np.asarray(
-                    self.scenario.pad_shift_delta_xy, dtype=float
-                )
+                delta_xy = np.asarray(self.scenario.pad_shift_delta_xy, dtype=float)
+                self.state[dyn.POS][:2] -= delta_xy
+                # Track the cumulative teleport so the GPS can be given the
+                # continuous position (state + accum = un-teleported).
+                self._pad_shift_accum[:2] += delta_xy
                 self._pad_shifted = True
             done, reason = self.scenario.check_done(self.state, self.t)
             if done:
@@ -322,7 +334,8 @@ class LandingEnv(gym.Env):
             accel_body = R.T @ (a_world + g_up)
             mag_ref = np.asarray(self.sensors.config.mag_ref, dtype=float)
             self.sensor_reading = self.sensors.sample(
-                self.t, accel_body, self.state[dyn.OMEGA], self.state[dyn.POS],
+                self.t, accel_body, self.state[dyn.OMEGA],
+                self.state[dyn.POS] + self._pad_shift_accum,
                 dt_elapsed, self._rng, mag_body_true=R.T @ mag_ref,
             )
 

@@ -327,8 +327,15 @@ def _run_one_episode(args):
     done = False
     ep_energy = 0.0
     while not done:
-        if is_ekf or mode == "estimated":
-            ctrl_state = est  # EKF path always flies on the estimate
+        if is_ekf:
+            # The EKF tracks the *continuous* (inertial) position; the
+            # controllers regulate to the pad at the origin.  Convert by
+            # subtracting the accumulated divert offset so the divert shows
+            # up as a moved target, not a teleported estimate.
+            ctrl_state = est.copy()
+            ctrl_state[dyn.POS] = ctrl_state[dyn.POS] - env._pad_shift_accum
+        elif mode == "estimated":
+            ctrl_state = est  # low-pass estimate is already pad-relative
         elif mode == "true":
             ctrl_state = env.state
         elif mode == "measured":
@@ -445,7 +452,10 @@ def eval_mode(
         done = False
         ep_energy = 0.0
         while not done:
-            if is_ekf or mode == "estimated":
+            if is_ekf:
+                ctrl_state = est.copy()
+                ctrl_state[dyn.POS] = ctrl_state[dyn.POS] - env._pad_shift_accum
+            elif mode == "estimated":
                 ctrl_state = est
             elif mode == "true":
                 ctrl_state = env.state
