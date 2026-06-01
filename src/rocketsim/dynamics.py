@@ -39,9 +39,31 @@ class Command:
     # Only takes effect when Vehicle.edf_vane_torque_max > 0.
     roll_cmd: float = 0.0
 
+    # ─── RCS fan-array channels (physical units) ─────────────────────
+    # Desired *body-frame* wrench the canted RCS ring should produce.
+    # Forces in N, torques in N·m.  Only take effect when the vehicle has
+    # an RCS array (Vehicle.rcs_B is not None); the dynamics allocates the
+    # request onto the fans by least squares and clamps to authority.
+    # rcs_mz is the RCS roll channel (independent of the vane's roll_cmd).
+    rcs_fx: float = 0.0  # lateral force, body x (N)
+    rcs_fy: float = 0.0  # lateral force, body y (N)
+    rcs_mz: float = 0.0  # roll torque, body z (N·m)
+    rcs_mx: float = 0.0  # pitch/yaw assist, body x (N·m)
+    rcs_my: float = 0.0  # pitch/yaw assist, body y (N·m)
+
     def as_array(self) -> np.ndarray:
         return np.array(
-            [self.throttle, self.gimbal_x, self.gimbal_y, self.roll_cmd]
+            [
+                self.throttle,
+                self.gimbal_x,
+                self.gimbal_y,
+                self.roll_cmd,
+                self.rcs_fx,
+                self.rcs_fy,
+                self.rcs_mz,
+                self.rcs_mx,
+                self.rcs_my,
+            ]
         )
 
 
@@ -100,6 +122,26 @@ def state_derivative(
     # vane torque term below is a no-op when no roll command is given.
     roll_cmd = float(np.clip(cmd[3], -1.0, 1.0)) if len(cmd) > 3 else 0.0
 
+    # --- Optional canted RCS fan array (throttle-independent wrench) ---
+    # Allocate the desired body-frame wrench [Fx,Fy,Mx,My,Mz] onto the
+    # fans by least squares, clamp each fan to its thrust limit, then
+    # recompute the wrench actually produced.  The clamp is what enforces
+    # both the authority limit and the "4 fans can't span all 5 DOF at
+    # once" coupling.
+    f_rcs_world = np.zeros(3)
+    rcs_torque_body = np.zeros(3)
+    if vehicle.rcs_B is not None and len(cmd) >= 9:
+        # cmd[4:9] = [rcs_fx, rcs_fy, rcs_mz, rcs_mx, rcs_my]; reorder to
+        # the allocation's row selection Fx,Fy,Mx,My,Mz.
+        desired = np.array([cmd[4], cmd[5], cmd[7], cmd[8], cmd[6]])
+        if np.any(desired):
+            fan_thrust = vehicle.rcs_B_pinv @ desired
+            lo = -vehicle.rcs_fan_max if vehicle.rcs_reversible else 0.0
+            fan_thrust = np.clip(fan_thrust, lo, vehicle.rcs_fan_max)
+            wrench = vehicle.rcs_B @ fan_thrust  # actual [F(3); M(3)]
+            f_rcs_world = quat.quat_rotate(q, wrench[:3])
+            rcs_torque_body = wrench[3:6]
+
     # --- Forces ---
     dir_body = thrust_direction_body(gx, gy)
     f_thrust_body = thrust * dir_body
@@ -120,7 +162,13 @@ def state_derivative(
     else:
         f_drag_world = np.zeros(3)
 
-    accel = (f_thrust_world + f_gravity_world + f_drag_world + external_force) / vehicle.mass
+    accel = (
+        f_thrust_world
+        + f_gravity_world
+        + f_drag_world
+        + f_rcs_world
+        + external_force
+    ) / vehicle.mass
 
     # --- Torque (body frame) ---
     r_engine = np.array([0.0, 0.0, -vehicle.engine_offset])
@@ -154,6 +202,9 @@ def state_derivative(
             * (max(thrust, 0.0) / vehicle.max_thrust)
         )
         torque_body = torque_body + np.array([0.0, 0.0, vane_tau_z])
+
+    # RCS fan-array torque (allocated above, throttle-independent).
+    torque_body = torque_body + rcs_torque_body
 
     ang_accel = vehicle.inertia_inv @ (torque_body - np.cross(omega, vehicle.inertia @ omega))
 

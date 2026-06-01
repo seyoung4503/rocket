@@ -9,7 +9,29 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from rocketsim import dynamics as dyn  # noqa: E402
 from rocketsim import quaternion as quat  # noqa: E402
-from rocketsim.vehicle import Environment, edf_testbed  # noqa: E402
+from rocketsim.vehicle import (  # noqa: E402
+    Environment,
+    Vehicle,
+    edf_testbed,
+    make_canted_quad,
+)
+
+
+def _rcs_vehicle(fan_max: float = 3.0) -> Vehicle:
+    """edf testbed fitted with the default canted RCS quad."""
+    pos, dirs = make_canted_quad()
+    v = edf_testbed()
+    v.rcs_fan_positions = pos
+    v.rcs_fan_dirs = dirs
+    v.rcs_fan_max = fan_max
+    v._build_rcs_allocation()
+    return v
+
+
+def _rcs_cmd(throttle=0.0, rcs_fx=0.0, rcs_fy=0.0, rcs_mz=0.0,
+             rcs_mx=0.0, rcs_my=0.0):
+    return np.array([throttle, 0.0, 0.0, 0.0, rcs_fx, rcs_fy,
+                     rcs_mz, rcs_mx, rcs_my])
 
 
 def test_quaternion_rotation_identity():
@@ -147,6 +169,83 @@ def test_edf_vane_cancels_edf_roll_reaction_at_hover():
     cmd4 = np.array([hover, 0.0, 0.0, roll_cmd])
     d = dyn.state_derivative(s, cmd4, v, env)
     assert abs(d[dyn.OMEGA][2]) < 1e-9
+
+
+def test_rcs_lateral_force_works_at_zero_throttle():
+    """The whole point of the fan array vs the vane: it produces a
+    lateral body-frame force even with the main EDF at zero thrust."""
+    v, env = _rcs_vehicle(), Environment()
+    s = dyn.initial_state(thrust=0.0)  # main engine off
+    d = dyn.state_derivative(s, _rcs_cmd(throttle=0.0, rcs_fx=2.0), v, env)
+    # Upright + thrust 0: only gravity (z) and the RCS lateral force.
+    assert d[dyn.VEL][0] > 0.5  # real +x acceleration, no main thrust
+    assert np.isclose(d[dyn.VEL][2], -env.gravity, atol=0.2)  # ~freefall in z
+
+
+def test_rcs_disabled_vehicle_ignores_lateral_force():
+    """A vehicle without the array sees no effect from the RCS channels."""
+    v, env = edf_testbed(), Environment()
+    assert v.rcs_B is None
+    s = dyn.initial_state(thrust=0.0)
+    d = dyn.state_derivative(s, _rcs_cmd(rcs_fx=2.0, rcs_mz=0.5), v, env)
+    assert abs(d[dyn.VEL][0]) < 1e-9
+    assert abs(d[dyn.OMEGA][2]) < 1e-9
+
+
+def test_rcs_roll_torque_at_zero_throttle():
+    """RCS roll (rcs_mz) is throttle-independent — unlike the vane,
+    which produces nothing at zero thrust.  Pure Mz is exactly in the
+    array's span, so the realized torque matches the request."""
+    v, env = _rcs_vehicle(), Environment()
+    s = dyn.initial_state(thrust=0.0)
+    d = dyn.state_derivative(s, _rcs_cmd(rcs_mz=0.3), v, env)
+    expected = 0.3 / v.inertia[2, 2]  # tau_z / I_zz
+    assert np.isclose(d[dyn.OMEGA][2], expected, rtol=1e-3)
+    # The symmetric roll mode is *clean*: no parasitic pitch/yaw and no
+    # lateral force leak (this is the must-have channel, fully decoupled).
+    assert abs(d[dyn.OMEGA][0]) < 1e-6
+    assert abs(d[dyn.OMEGA][1]) < 1e-6
+    assert abs(d[dyn.VEL][0]) < 1e-6
+    assert abs(d[dyn.VEL][1]) < 1e-6
+
+
+def test_rcs_backward_compatible_with_short_cmd():
+    """A 4-element command on an RCS vehicle is a no-op for the array."""
+    v, env = _rcs_vehicle(), Environment()
+    s = dyn.initial_state(thrust=v.mass * env.gravity)
+    cmd4 = np.array([0.5, 0.0, 0.0, 0.0])
+    d = dyn.state_derivative(s, cmd4, v, env)
+    assert abs(d[dyn.OMEGA][2]) < 1e-9
+    assert abs(d[dyn.VEL][0]) < 1e-9
+
+
+def test_rcs_authority_saturates():
+    """A wrench beyond the fans' capacity clamps to the achievable max
+    rather than scaling linearly with the request."""
+    v, env = _rcs_vehicle(fan_max=3.0), Environment()
+    s = dyn.initial_state(thrust=0.0)
+    # 100 N·m is ~75x the array's roll authority -> must saturate.
+    d = dyn.state_derivative(s, _rcs_cmd(rcs_mz=100.0), v, env)
+    realized_tau = d[dyn.OMEGA][2] * v.inertia[2, 2]
+    # Max roll torque ~ 4 * r * cos(cant) * fan_max = 4*0.12*cos20°*3.
+    max_tau = 4 * 0.12 * np.cos(np.deg2rad(20.0)) * 3.0
+    assert realized_tau < 1.05 * max_tau  # clamped, not 100 N·m
+    assert realized_tau > 0.5 * max_tau   # still uses real authority
+
+
+def test_rcs_lateral_force_dominates_commanded_axis():
+    """A +x force command realizes force mostly on +x with little leak
+    onto +y.  (With only 4 fans the lateral command does couple into
+    some roll/pitch torque — that's the physical 4-DOF limit — but the
+    *force* axis itself stays clean, so the controller can treat x and y
+    lateral RCS independently.)"""
+    v, env = _rcs_vehicle(), Environment()
+    s = dyn.initial_state(thrust=0.0)
+    d = dyn.state_derivative(s, _rcs_cmd(rcs_fx=2.0), v, env)
+    fx = v.mass * d[dyn.VEL][0]
+    fy = v.mass * d[dyn.VEL][1]
+    assert fx > 0.5                # realizes a real fraction of the 2 N ask
+    assert abs(fx) > 5.0 * abs(fy)  # +x command barely leaks into +y
 
 
 if __name__ == "__main__":
