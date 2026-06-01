@@ -130,6 +130,9 @@ tests/test_dynamics.py         + RCS 단위테스트 7개
 → **그동안 물리·액추에이터(EDF roll/vane/RCS)에 집중. Navigation·Safety Filter 가
 가장 얇음.** 원래 "Navigation-first" 우선순위였음.
 
+**상세 갭 분석**: `docs/2026-06-01_1709_v1_flight_computer_gaps.md` — 각 계층의
+현재 상태/갭/구현 스케치/우선순위 (Sensor+EKF 1순위, Safety Filter 2순위).
+
 ---
 
 ## 7. 다음 후보
