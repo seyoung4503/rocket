@@ -1,3 +1,6 @@
+> ⚠️ **SUPERSEDED** by `docs/2026-06-07_0026_v1_session_handoff.md`
+> (현실 센서 + EKF/MEKF + Q/R 튜닝 작업 반영). 최신 anchor 는 그쪽.
+
 # 세션 핸드오프 — 2026-06-01 17:07 KST
 
 오전 핸드오프(`2026-06-01_1145_v1_session_handoff.md`) 이후 진행된 작업을
