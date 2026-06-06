@@ -689,4 +689,14 @@ cascaded EKF 의 짐벌-자세-오염을 **15-state 결합 error-state EKF**[δp
 
 자료: `docs/2026-06-01_2109_v1_coupled_mekf.md` §4 갱신.
 
+## 2026-06-06 23:13 (KST) — EKF Q/R Optuna 튜닝: worst-case 43% → 60%
+
+결합 MEKF 의 Q/R(신뢰 다이얼: Q=모델 신뢰 sigma_acc/gyro/bg/ba, R=센서 신뢰)을 손으로 찍은 추측값 → Optuna 자동 튜닝. `tune_controller.py` 에 `mekf` 타겟(kind="estimator") 추가 — 고정 actuator_rcs 로 realistic+mekf 경로 80ep 돌려 mean+2×min 점수, TPE 40 trial. best: sigma_acc 0.68 / sigma_gyro 0.013 / sigma_ba 0.18 / **r_scale 2.99(센서를 ~3배 덜 믿음)**. EKF 기본값에 baked-in.
+
+**n=50**: calm 97→100, moderate 87→92, **hard 43→60**, divert 67→82, **divert_hard 47→72**, spin 93→98. worst-case **43→60**. 이상화 상한(87-100)과의 갭 절반으로 축소(hard 44→27pp). 교훈: 자동 튜닝이 비직관적 최적("센서 덜 믿어라") 발견 — 컨트롤러 튜닝 때와 동일.
+
+**다음**: 속도센서(optical flow)로 추가 회복, 컨트롤러를 추정오차에 robust 하게, RCS 게인을 추정기와 함께 재튜닝, STM32 하드웨어.
+
+자료: `docs/2026-06-06_2313_v1_mekf_qr_tuning.md`.
+
 <!-- 새 항목은 이 줄 위에 추가 -->
