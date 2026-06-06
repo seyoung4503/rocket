@@ -45,14 +45,19 @@ class CoupledEkfStateEstimator:
     def __init__(
         self,
         mass: float = 2.5,
-        gps_noise: float = 0.10,
-        baro_noise: float = 0.12,
-        mag_noise: float = 0.03,
+        # Defaults below are the Optuna-tuned Q/R (.tuning/mekf.db, 2026-06-06,
+        # objective = mean + 2*min over moderate/hard/divert/divert_hard).
+        # The measurement-noise values are the *filter's belief* (the true
+        # sensor noise is 0.10/0.12/0.03); the tune inflated R ~3x (r_scale
+        # 2.99) — the filter does better trusting the sensors a bit less.
+        gps_noise: float = 0.30,
+        baro_noise: float = 0.36,
+        mag_noise: float = 0.09,
         mag_ref: tuple = (1.0, 0.0, 0.0),
-        sigma_acc: float = 0.6,  # accel process driver (m/s^2)
-        sigma_gyro: float = 0.03,  # gyro process driver (rad/s)
-        sigma_bg: float = 0.003,  # gyro-bias random walk
-        sigma_ba: float = 0.03,  # accel-bias random walk
+        sigma_acc: float = 0.679,  # accel process driver (m/s^2)
+        sigma_gyro: float = 0.0133,  # gyro process driver (rad/s)
+        sigma_bg: float = 0.00408,  # gyro-bias random walk
+        sigma_ba: float = 0.179,  # accel-bias random walk
     ):
         self.mass = float(mass)
         self.r_gps = float(gps_noise) ** 2

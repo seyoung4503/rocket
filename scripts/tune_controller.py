@@ -61,6 +61,10 @@ class TuningTarget:
     name: str
     suggest: Callable[["optuna.trial.Trial"], dict]
     build: Callable[[dict, object, object], object]
+    # "controller" tunes a controller (default, low-pass estimator path);
+    # "estimator" tunes the EKF Q/R while flying a fixed controller on the
+    # realistic-sensor + coupled-EKF path.
+    kind: str = "controller"
 
 
 def _build_scp_warm(params: dict, vehicle, world):
@@ -145,6 +149,42 @@ def _suggest_actuator_roll(trial: "optuna.trial.Trial") -> dict:
     return params
 
 
+# --------------------------------------------------------------------------
+# Estimator target: tune the coupled-EKF Q/R "trust dials".  R (measurement
+# noise) is mostly fixed by the sensor spec, so the search focuses on the
+# process-noise drivers Q (sigma_acc/gyro/bias) plus a small slack multiplier
+# on R.  The episode runner (kind="estimator") flies a fixed actuator_rcs
+# controller on the realistic-sensor + coupled-EKF path and scores soft
+# landings.
+# --------------------------------------------------------------------------
+
+
+def _build_mekf(params: dict, vehicle, world):
+    from rocketsim.navigation.mekf import CoupledEkfStateEstimator
+
+    r_scale = params.get("r_scale", 1.0)
+    return CoupledEkfStateEstimator(
+        mass=vehicle.mass,
+        gps_noise=0.10 * r_scale,
+        baro_noise=0.12 * r_scale,
+        mag_noise=0.03 * r_scale,
+        sigma_acc=params["sigma_acc"],
+        sigma_gyro=params["sigma_gyro"],
+        sigma_bg=params["sigma_bg"],
+        sigma_ba=params["sigma_ba"],
+    )
+
+
+def _suggest_mekf(trial: "optuna.trial.Trial") -> dict:
+    return {
+        "sigma_acc": trial.suggest_float("sigma_acc", 0.1, 3.0, log=True),
+        "sigma_gyro": trial.suggest_float("sigma_gyro", 0.005, 0.2, log=True),
+        "sigma_bg": trial.suggest_float("sigma_bg", 0.0005, 0.02, log=True),
+        "sigma_ba": trial.suggest_float("sigma_ba", 0.005, 0.2, log=True),
+        "r_scale": trial.suggest_float("r_scale", 0.5, 3.0, log=True),
+    }
+
+
 TARGETS: dict[str, TuningTarget] = {
     "scp_warm": TuningTarget(
         name="scp_warm",
@@ -161,6 +201,12 @@ TARGETS: dict[str, TuningTarget] = {
         suggest=_suggest_actuator_roll,
         build=_build_actuator_roll,
     ),
+    "mekf": TuningTarget(
+        name="mekf",
+        suggest=_suggest_mekf,
+        build=_build_mekf,
+        kind="estimator",
+    ),
 }
 
 
@@ -173,6 +219,8 @@ TARGETS: dict[str, TuningTarget] = {
 def _run_one_episode(args):
     target_name, params, difficulty, seed, env_kwargs = args
     target = TARGETS[target_name]
+    if target.kind == "estimator":
+        return _run_estimator_episode(target, params, difficulty, seed, env_kwargs)
     env = make_landing_env(difficulty, **env_kwargs)
     env.reset(seed=seed)
     ctrl = target.build(params, env.base, env.world)
@@ -185,6 +233,39 @@ def _run_one_episode(args):
         cmd = ctrl(env.t, est)
         _, _, term, trunc, info = env.step(env.command_to_action(cmd))
         est = estimator.update(env.measured, env.control_dt)
+        done = term or trunc
+    return bool(info.get("success", False))
+
+
+def _run_estimator_episode(target, params, difficulty, seed, env_kwargs):
+    """Fly a fixed actuator_rcs controller on the realistic-sensor + EKF path,
+    with the EKF built from the trial's Q/R params.  Mirrors the EKF handling
+    in evaluate_navigation (continuous-GPS / pad-relative handoff)."""
+    from rocketsim import dynamics as dyn
+    from rocketsim.controllers import (
+        LandingActuatorAwareWaypointPID,
+        RcsWrapper,
+    )
+
+    kw = dict(env_kwargs)
+    kw["realistic_sensors"] = True
+    kw.setdefault("edf_roll", True)
+    kw.setdefault("edf_rcs", True)
+    env = make_landing_env(difficulty, **kw)
+    env.reset(seed=seed)
+    ctrl = RcsWrapper(
+        LandingActuatorAwareWaypointPID(env.base, env.world), env.base, env.world
+    )
+    ekf = target.build(params, env.base, env.world)
+    ekf.reset(env.sensor_reading)
+    done = False
+    while not done:
+        est = ekf.state()
+        est_ctrl = est.copy()
+        est_ctrl[dyn.POS] = est_ctrl[dyn.POS] - env._pad_shift_accum
+        cmd = ctrl(env.t, est_ctrl)
+        _, _, term, trunc, info = env.step(env.command_to_action(cmd))
+        ekf.update(env.sensor_reading)
         done = term or trunc
     return bool(info.get("success", False))
 
