@@ -63,8 +63,13 @@ class TuningTarget:
     build: Callable[[dict, object, object], object]
     # "controller" tunes a controller (default, low-pass estimator path);
     # "estimator" tunes the EKF Q/R while flying a fixed controller on the
-    # realistic-sensor + coupled-EKF path.
+    # realistic-sensor + coupled-EKF path;
+    # "nav_controller" tunes a controller on that same realistic-sensor +
+    # coupled-EKF path (the estimator stays at its defaults).
     kind: str = "controller"
+    # Parameter sets tried first, before the sampler takes over (the first one
+    # should be the current defaults, so the study records the baseline).
+    seeds: tuple = ()
 
 
 def _build_scp_warm(params: dict, vehicle, world):
@@ -185,6 +190,49 @@ def _suggest_mekf(trial: "optuna.trial.Trial") -> dict:
     }
 
 
+# --------------------------------------------------------------------------
+# actuator_rcs on the realistic-sensor path: the RCS lateral PD (how much of
+# the sideways work the fan ring takes over from tilting the main thrust) and
+# the landing gate (how centered / slow / level the vehicle must be before the
+# descent is allowed to continue near the ground).  June's values were tuned
+# against the idealized estimator and the CG-at-z=0 touchdown; this target
+# re-tunes them against whatever env the CLI selects (e.g. --physics mujoco
+# --gps-velocity, where success also requires standing after touchdown).
+# --------------------------------------------------------------------------
+
+_RCS_KEYS = ("kp_pos", "kd_pos", "force_clamp")
+
+# Current defaults (RcsWrapper + LandingGuidanceConfig), tried first.
+_ACTUATOR_RCS_DEFAULTS = {
+    "kp_pos": 0.6, "kd_pos": 1.6, "force_clamp": 6.0,
+    "creep": 0.35, "tight_frac": 0.5, "gate_tilt_deg": 8.0,
+    "gate_speed": 0.7, "v_min": 0.25,
+}
+
+
+def _build_actuator_rcs(params: dict, vehicle, world):
+    from rocketsim.controllers import LandingActuatorAwareWaypointPID, RcsWrapper
+
+    rcs = {k: params[k] for k in _RCS_KEYS if k in params}
+    gate = {k: v for k, v in params.items() if k not in _RCS_KEYS}
+    return RcsWrapper(
+        LandingActuatorAwareWaypointPID(vehicle, world, **gate), vehicle, world, **rcs
+    )
+
+
+def _suggest_actuator_rcs(trial: "optuna.trial.Trial") -> dict:
+    return {
+        "kp_pos": trial.suggest_float("kp_pos", 0.2, 4.0, log=True),
+        "kd_pos": trial.suggest_float("kd_pos", 0.5, 8.0, log=True),
+        "force_clamp": trial.suggest_float("force_clamp", 3.0, 10.0),
+        "creep": trial.suggest_float("creep", 0.03, 0.5, log=True),
+        "tight_frac": trial.suggest_float("tight_frac", 0.25, 0.8),
+        "gate_tilt_deg": trial.suggest_float("gate_tilt_deg", 3.0, 10.0),
+        "gate_speed": trial.suggest_float("gate_speed", 0.3, 1.0),
+        "v_min": trial.suggest_float("v_min", 0.1, 0.4),
+    }
+
+
 TARGETS: dict[str, TuningTarget] = {
     "scp_warm": TuningTarget(
         name="scp_warm",
@@ -207,6 +255,19 @@ TARGETS: dict[str, TuningTarget] = {
         build=_build_mekf,
         kind="estimator",
     ),
+    "actuator_rcs": TuningTarget(
+        name="actuator_rcs",
+        suggest=_suggest_actuator_rcs,
+        build=_build_actuator_rcs,
+        kind="nav_controller",
+        seeds=(
+            _ACTUATOR_RCS_DEFAULTS,
+            # Wait longer for a level, slow moment before touching down.
+            {**_ACTUATOR_RCS_DEFAULTS, "creep": 0.12, "tight_frac": 0.35, "gate_tilt_deg": 5.0},
+            # Let the fan ring do more of the sideways work.
+            {**_ACTUATOR_RCS_DEFAULTS, "kp_pos": 1.5, "kd_pos": 3.5, "force_clamp": 9.0},
+        ),
+    ),
 }
 
 
@@ -219,8 +280,8 @@ TARGETS: dict[str, TuningTarget] = {
 def _run_one_episode(args):
     target_name, params, difficulty, seed, env_kwargs = args
     target = TARGETS[target_name]
-    if target.kind == "estimator":
-        return _run_estimator_episode(target, params, difficulty, seed, env_kwargs)
+    if target.kind in ("estimator", "nav_controller"):
+        return _run_nav_episode(target, params, difficulty, seed, env_kwargs)
     env = make_landing_env(difficulty, **env_kwargs)
     env.reset(seed=seed)
     ctrl = target.build(params, env.base, env.world)
@@ -237,15 +298,17 @@ def _run_one_episode(args):
     return bool(info.get("success", False))
 
 
-def _run_estimator_episode(target, params, difficulty, seed, env_kwargs):
-    """Fly a fixed actuator_rcs controller on the realistic-sensor + EKF path,
-    with the EKF built from the trial's Q/R params.  Mirrors the EKF handling
-    in evaluate_navigation (continuous-GPS / pad-relative handoff)."""
+def _run_nav_episode(target, params, difficulty, seed, env_kwargs):
+    """Fly actuator_rcs on the realistic-sensor + coupled-EKF path.  The
+    trial's params build the EKF (kind="estimator", controller at defaults) or
+    the controller (kind="nav_controller", EKF at defaults).  Mirrors the EKF
+    handling in evaluate_navigation (continuous-GPS / pad-relative handoff)."""
     from rocketsim import dynamics as dyn
     from rocketsim.controllers import (
         LandingActuatorAwareWaypointPID,
         RcsWrapper,
     )
+    from rocketsim.navigation.mekf import CoupledEkfStateEstimator
 
     kw = dict(env_kwargs)
     kw["realistic_sensors"] = True
@@ -253,10 +316,14 @@ def _run_estimator_episode(target, params, difficulty, seed, env_kwargs):
     kw.setdefault("edf_rcs", True)
     env = make_landing_env(difficulty, **kw)
     env.reset(seed=seed)
-    ctrl = RcsWrapper(
-        LandingActuatorAwareWaypointPID(env.base, env.world), env.base, env.world
-    )
-    ekf = target.build(params, env.base, env.world)
+    if target.kind == "estimator":
+        ctrl = RcsWrapper(
+            LandingActuatorAwareWaypointPID(env.base, env.world), env.base, env.world
+        )
+        ekf = target.build(params, env.base, env.world)
+    else:
+        ctrl = target.build(params, env.base, env.world)
+        ekf = CoupledEkfStateEstimator(mass=env.base.mass)
     ekf.reset(env.sensor_reading)
     done = False
     while not done:
@@ -304,6 +371,7 @@ def run_study(
     n_workers: int,
     storage_path: Path,
     env_kwargs: dict | None = None,
+    seed_start: int = 0,
 ):
     import optuna
 
@@ -325,9 +393,14 @@ def run_study(
     print(
         f"Tuning {target_name}.  Storage: {storage_path}\n"
         f"Trials so far: {len(study.trials)}.  Budget: +{n_trials} trials.\n"
-        f"Episodes per scenario: {n_episodes} ({len(scenarios)} scenarios).\n"
-        f"Env: {env_kwargs or 'idealized (no EDF physics)'}."
+        f"Episodes per scenario: {n_episodes} ({len(scenarios)} scenarios), "
+        f"seeds {seed_start}..{seed_start + n_episodes - 1}.\n"
+        f"Env: {env_kwargs or 'idealized (no EDF physics)'}.",
+        flush=True,
     )
+    if not study.trials:
+        for seeded in target.seeds:
+            study.enqueue_trial(dict(seeded))
 
     def objective(trial: "optuna.trial.Trial") -> float:
         params = target.suggest(trial)
@@ -336,7 +409,7 @@ def run_study(
         tasks = [
             (target_name, params, d, seed, env_kwargs)
             for d in scenarios
-            for seed in range(n_episodes)
+            for seed in range(seed_start, seed_start + n_episodes)
         ]
         with ProcessPoolExecutor(max_workers=n_workers) as ex:
             results = list(ex.map(_run_one_episode, tasks, chunksize=1))
@@ -347,7 +420,10 @@ def run_study(
         # Report per-scenario rates so the dashboard can show them.
         for d, rate in success_by_scenario.items():
             trial.set_user_attr(f"rate_{d}", rate)
-        return objective_score(success_by_scenario)
+        score = objective_score(success_by_scenario)
+        rates = " ".join(f"{d}={r * 100:.0f}%" for d, r in success_by_scenario.items())
+        print(f"trial {trial.number:3d}  score {score:.4f}  {rates}", flush=True)
+        return score
 
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
 
@@ -413,6 +489,26 @@ def main() -> int:
         default=0.5,
         help="vane authority in N·m at full thrust",
     )
+    ap.add_argument(
+        "--physics",
+        choices=("rocketsim", "mujoco"),
+        default="rocketsim",
+        help="physics engine (see evaluate_navigation.py); with 'mujoco' a "
+             "success also requires standing at rest after touchdown",
+    )
+    ap.add_argument(
+        "--gps-velocity",
+        action="store_true",
+        help="GPS fix also carries Doppler velocity (estimator / "
+             "nav_controller targets only)",
+    )
+    ap.add_argument(
+        "--seed-start",
+        type=int,
+        default=0,
+        help="first episode seed; use a range the evaluation does not use "
+             "(evaluate_navigation.py runs seeds 0..episodes-1)",
+    )
     args = ap.parse_args()
 
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
@@ -428,6 +524,12 @@ def main() -> int:
     if args.edf_vane:
         env_kwargs["edf_vane"] = True
         env_kwargs["edf_vane_torque_max"] = args.edf_vane_torque_max
+    if args.physics != "rocketsim":
+        env_kwargs["physics"] = args.physics
+    if args.gps_velocity:
+        if TARGETS[args.target].kind == "controller":
+            ap.error("--gps-velocity needs an estimator / nav_controller target")
+        env_kwargs["gps_velocity"] = True
     run_study(
         args.target,
         args.trials,
@@ -436,6 +538,7 @@ def main() -> int:
         args.workers,
         storage,
         env_kwargs,
+        seed_start=args.seed_start,
     )
     return 0
 

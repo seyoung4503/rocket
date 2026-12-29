@@ -47,6 +47,7 @@ class LandingEnv(gym.Env):
         n_stack: int = 1,
         obs_noise: float = 0.0,
         realistic_sensors: bool = False,
+        gps_velocity: bool = False,
         seed: int | None = None,
     ):
         super().__init__()
@@ -74,8 +75,14 @@ class LandingEnv(gym.Env):
         if realistic_sensors:
             from ..navigation.sensors import ImuGpsBaroConfig, RealisticSensorSuite
 
-            self.sensors = RealisticSensorSuite(ImuGpsBaroConfig())
+            # gps_velocity: the GPS fix also carries the receiver's Doppler
+            # velocity (see navigation/sensors.py).
+            self.sensors = RealisticSensorSuite(
+                ImuGpsBaroConfig(gps_velocity=gps_velocity)
+            )
         else:
+            if gps_velocity:
+                raise ValueError("gps_velocity needs realistic_sensors=True")
             self.sensors = None
         self.sensor_reading = None
         # Residual RL: the PID baseline produces the action; the policy only adds
@@ -126,6 +133,24 @@ class LandingEnv(gym.Env):
         self.state = dyn.initial_state()
         self.t = 0.0
         self._prev_gimbal = np.zeros(2)
+
+    # --- physics hooks ------------------------------------------------------
+    # The plant lives behind these three methods so a second physics engine
+    # can stand in for the built-in equations (see envs/mujoco_env.py).  The
+    # defaults ARE the original rocketsim behavior.
+
+    def _on_reset(self) -> None:
+        """Called once per episode after ``self.state`` / ``self.vehicle`` are sampled."""
+
+    def _integrate(self, applied: np.ndarray, wind: np.ndarray, fext: np.ndarray) -> np.ndarray:
+        """Advance the true state by one ``sim_dt`` under the applied command."""
+        return dyn.rk4_step(
+            self.state, applied, self.sim_dt, self.vehicle, self.world, wind, fext
+        )
+
+    def _check_done(self) -> tuple[bool, str]:
+        """Episode termination for the current ``self.state`` / ``self.t``."""
+        return self.scenario.check_done(self.state, self.t)
 
     # --- helpers ------------------------------------------------------------
 
@@ -242,6 +267,7 @@ class LandingEnv(gym.Env):
         # subsequent steps don't re-translate the state.
         self._pad_shifted = False
         self._pad_shift_accum = np.zeros(3)
+        self._on_reset()
         self.measured = self._measure()
         if self.sensors is not None:
             # Static initial alignment: at rest the accelerometer reads +g
@@ -255,6 +281,7 @@ class LandingEnv(gym.Env):
                 self.t, accel0, self.state[dyn.OMEGA],
                 self.state[dyn.POS] + self._pad_shift_accum,
                 self.control_dt, self._rng, mag_body_true=R.T @ mag_ref,
+                vel_true=self.state[dyn.VEL],
             )
         self._prev_phi = self.scenario.potential(self.state)
         if self.residual:
@@ -296,9 +323,7 @@ class LandingEnv(gym.Env):
 
             wind, fext = self.disturbance.step(self.t, self.sim_dt, self._rng)
             prev_t = self.t
-            self.state = dyn.rk4_step(
-                self.state, applied, self.sim_dt, self.vehicle, self.world, wind, fext
-            )
+            self.state = self._integrate(applied, wind, fext)
             self.t += self.sim_dt
             # In-flight pad shift (divert scenario). If t just crossed the
             # shift moment, rigidly translate the stored POS so subsequent
@@ -317,7 +342,7 @@ class LandingEnv(gym.Env):
                 # continuous position (state + accum = un-teleported).
                 self._pad_shift_accum[:2] += delta_xy
                 self._pad_shifted = True
-            done, reason = self.scenario.check_done(self.state, self.t)
+            done, reason = self._check_done()
             if done:
                 break
 
@@ -337,6 +362,7 @@ class LandingEnv(gym.Env):
                 self.t, accel_body, self.state[dyn.OMEGA],
                 self.state[dyn.POS] + self._pad_shift_accum,
                 dt_elapsed, self._rng, mag_body_true=R.T @ mag_ref,
+                vel_true=self.state[dyn.VEL],
             )
 
         # Potential-difference shaping (Phi' - Phi): a fixed point gives ZERO
@@ -368,6 +394,8 @@ def make_landing_env(
     rcs_fan_max: float = 3.0,
     rcs_reversible: bool = True,
     rcs_array_mass: float = 0.4,
+    physics: str = "rocketsim",
+    vehicle_overrides: dict | None = None,
     **kwargs,
 ) -> LandingEnv:
     """Factory: difficulty in
@@ -411,7 +439,36 @@ def make_landing_env(
     else:
         dist, rand = presets[difficulty]()
         scenario = LandingScenario.hard() if difficulty == "hard" else LandingScenario()
-    env = LandingEnv(scenario=scenario, disturbance=dist, randomization=rand, **kwargs)
+    if physics == "rocketsim":
+        env_cls = LandingEnv
+    elif physics == "mujoco":
+        from .mujoco_env import MujocoLandingEnv
+
+        env_cls = MujocoLandingEnv
+    else:
+        raise ValueError(f"unknown physics: {physics!r} (expected 'rocketsim' or 'mujoco')")
+    env = env_cls(scenario=scenario, disturbance=dist, randomization=rand, **kwargs)
+    if vehicle_overrides:
+        # A nominal vehicle model that does not come from vehicle.py's
+        # defaults -- e.g. cad/layout_model.py (parts layout -> mass,
+        # inertia, lever arm).  It replaces fields of the nominal model, so
+        # the controllers (which read mass / inertia / engine_offset from
+        # it) and the per-episode randomization both start from it.
+        # ``inertia`` may be the three diagonal values.
+        vehicles = [env.base]
+        if env.vehicle is not env.base:
+            vehicles.append(env.vehicle)
+        for v in vehicles:
+            for key, value in vehicle_overrides.items():
+                if not hasattr(v, key):
+                    raise KeyError(f"unknown vehicle field: {key}")
+                if key == "inertia":
+                    value = np.asarray(value, dtype=float)
+                    value = np.diag(value) if value.ndim == 1 else value
+                setattr(v, key, value)
+            v.__post_init__()  # refresh inertia_inv
+        if hasattr(env, "sync_model"):
+            env.sync_model()  # MuJoCo twin: move the airframe to the new CG
     if edf_roll:
         # Enable EDF fan reaction torque + gyroscopic precession on both
         # the controller-facing base vehicle and the simulator's vehicle.

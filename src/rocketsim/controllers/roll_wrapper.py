@@ -10,10 +10,11 @@ and stuffs the result into ``cmd.roll_cmd`` before passing the
 Command back.
 
 Reading the roll *angle* from a quaternion is the only subtle
-piece -- we use the existing ``quat_to_euler`` helper, which returns
-(roll, pitch, yaw) in the ZYX convention, and treat the roll
-component as the body-z deviation from the desired heading
-(default 0 = pad reference frame).
+piece -- we use ``quaternion.twist_about_z``, the rotation about the
+body z-axis taken directly from the quaternion, as the deviation from
+the desired heading (default 0 = pad reference frame).  (Until
+2026-12-29 this used ``quat_to_euler(q)[0]``, which is the tilt about
+x, so the P and I terms acted on the wrong angle.)
 
 Use case:
     from rocketsim.controllers import LandingPID, RollPIDWrapper
@@ -89,11 +90,10 @@ class RollPIDWrapper:
 
         q = state[dyn.QUAT]
         omega = state[dyn.OMEGA]
-        # Euler ZYX → (roll about body-z, pitch about y, yaw about x).
-        # quat_to_euler returns (roll, pitch, yaw); we treat the first
-        # component as the body-z heading deviation.
-        roll, _, _ = quat.quat_to_euler(q)
-        roll_err = self.target_roll - float(roll)
+        # Angle about the body z-axis (the long axis), read straight from
+        # the quaternion.
+        roll = quat.twist_about_z(q)
+        roll_err = quat.wrap_pi(self.target_roll - roll)
         omega_z = float(omega[2])
 
         # Integrate roll error with anti-windup.

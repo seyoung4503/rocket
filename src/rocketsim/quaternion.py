@@ -72,3 +72,23 @@ def tilt_angle(q: np.ndarray) -> float:
     body_z_world = quat_rotate(q, np.array([0.0, 0.0, 1.0]))
     cos_t = np.clip(body_z_world[2], -1.0, 1.0)
     return float(np.arccos(cos_t))
+
+
+def twist_about_z(q: np.ndarray) -> float:
+    """Rotation about the body z-axis (rad, in [-pi, pi]).
+
+    This is the "twist" of the swing-twist split q = q_swing ⊗ q_twist(z):
+    the part of the attitude that a torque about body z changes.  It does
+    not depend on how far the vehicle is tilted, and it is read straight
+    from the quaternion (no Euler angles).  Undefined only when the vehicle
+    is upside down (w = z = 0), where it returns 0.
+    """
+    w, _, _, z = quat_normalize(q)
+    if w < 0.0:
+        w, z = -w, -z
+    return 2.0 * float(np.arctan2(z, w))
+
+
+def wrap_pi(angle: float) -> float:
+    """Wrap an angle (rad) to [-pi, pi)."""
+    return float((angle + np.pi) % (2.0 * np.pi) - np.pi)

@@ -115,8 +115,11 @@ class RcsWrapper:
         vel = state[dyn.VEL]
 
         # --- Roll PID -> rcs_mz (N·m) ---
-        roll, _, _ = quat.quat_to_euler(q)
-        roll_err = self.target_roll - float(roll)
+        # Angle about the body z-axis (the long axis), not an Euler angle:
+        # quat_to_euler()[0] is the tilt about x, which is not what a
+        # body-z torque controls.
+        roll = quat.twist_about_z(q)
+        roll_err = quat.wrap_pi(self.target_roll - roll)
         omega_z = float(omega[2])
         dt = max(t - self._last_t, 0.0)
         self._last_t = t

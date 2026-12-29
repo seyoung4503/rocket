@@ -17,7 +17,8 @@ Convention:        q_true = q_nom ⊗ δq,  R(δθ) ≈ I + [δθ]×
 Sensors fused: IMU (propagation), position fix (GPS/mocap), barometer,
 magnetometer (heading).  The magnetometer is what makes rotation about the
 vertical (heading / roll-about-thrust-axis) observable — position alone
-cannot see it.
+cannot see it.  When the reading carries a GPS Doppler velocity
+(``SensorReading.gps_vel``) it is fused too, as a direct measurement of v.
 """
 
 from __future__ import annotations
@@ -53,6 +54,10 @@ class CoupledEkfStateEstimator:
         gps_noise: float = 0.30,
         baro_noise: float = 0.36,
         mag_noise: float = 0.09,
+        # Belief for the GPS Doppler velocity (true sensor noise 0.10 m/s),
+        # inflated by the same ~3x as the other measurements.  Only used when
+        # the reading carries a velocity.
+        gps_vel_noise: float = 0.30,
         mag_ref: tuple = (1.0, 0.0, 0.0),
         sigma_acc: float = 0.679,  # accel process driver (m/s^2)
         sigma_gyro: float = 0.0133,  # gyro process driver (rad/s)
@@ -63,6 +68,7 @@ class CoupledEkfStateEstimator:
         self.r_gps = float(gps_noise) ** 2
         self.r_baro = float(baro_noise) ** 2
         self.r_mag = float(mag_noise) ** 2
+        self.r_gps_vel = float(gps_vel_noise) ** 2
         self.mag_ref = np.asarray(mag_ref, dtype=float)
         self.mag_ref = self.mag_ref / (np.linalg.norm(self.mag_ref) + 1e-12)
         self.sig_acc = float(sigma_acc)
@@ -97,6 +103,8 @@ class CoupledEkfStateEstimator:
         )
         if reading.baro_alt is not None:
             self.p[2] = reading.baro_alt
+        if reading.gps_vel is not None:
+            self.v = np.asarray(reading.gps_vel, dtype=float).copy()
         self.P = np.diag(
             [0.5, 0.5, 0.5,        # pos
              1.0, 1.0, 1.0,        # vel
@@ -156,6 +164,9 @@ class CoupledEkfStateEstimator:
         if reading.gps_pos is not None:
             H = np.zeros((3, 15)); H[:, 0:3] = np.eye(3)
             self._update(H, np.asarray(reading.gps_pos) - self.p, self.r_gps * np.eye(3))
+        if reading.gps_vel is not None:
+            H = np.zeros((3, 15)); H[:, 3:6] = np.eye(3)
+            self._update(H, np.asarray(reading.gps_vel) - self.v, self.r_gps_vel * np.eye(3))
         if reading.baro_alt is not None:
             H = np.zeros((1, 15)); H[0, 2] = 1.0
             self._update(H, np.array([reading.baro_alt - self.p[2]]), np.array([[self.r_baro]]))

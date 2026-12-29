@@ -65,6 +65,10 @@ class SensorModel:
 #     they must be reconstructed by the estimator (the whole point of the EKF).
 #   * A position fix (GPS / motion-capture / vision) at a low rate.
 #   * A barometer / range finder giving altitude at a moderate rate.
+#   * Optionally (``gps_velocity``) the velocity the GPS receiver reports with
+#     each fix.  A receiver derives it from the Doppler shift of the carrier,
+#     independently of the position solution, so it is a direct velocity
+#     measurement and needs no extra part on the vehicle.
 # ---------------------------------------------------------------------------
 
 
@@ -78,6 +82,10 @@ class ImuGpsBaroConfig:
     gyro_bias_walk: float = 0.002  # rad/s per sqrt(s)
     gps_noise: float = 0.10  # m, position-fix std (per axis)
     gps_hz: float = 5.0  # position-fix rate
+    # GPS Doppler velocity, delivered with each position fix.  Off by default
+    # so the position-only suite (2026-06 results) is unchanged.
+    gps_velocity: bool = False
+    gps_vel_noise: float = 0.10  # m/s, velocity std (per axis)
     baro_noise: float = 0.12  # m, altitude std
     baro_hz: float = 10.0  # altitude rate
     mag_noise: float = 0.03  # unit-vector std on the magnetometer reading
@@ -96,6 +104,7 @@ class SensorReading:
     baro_alt: float | None  # altitude, or None this step
     dt: float
     mag_body: np.ndarray | None = None  # (3,) unit mag-field dir in body
+    gps_vel: np.ndarray | None = None  # (3,) world velocity with the fix, or None
 
 
 class RealisticSensorSuite:
@@ -113,6 +122,7 @@ class RealisticSensorSuite:
         self.gyro_bias = np.zeros(3)
         self._last_gps_t = -np.inf
         self._last_baro_t = -np.inf
+        self._vel_rng: np.random.Generator | None = None
 
     def reset(self, rng: np.random.Generator) -> None:
         c = self.config
@@ -120,6 +130,11 @@ class RealisticSensorSuite:
         self.gyro_bias = rng.normal(0.0, c.gyro_bias_std, 3)
         self._last_gps_t = -np.inf
         self._last_baro_t = -np.inf
+        # The velocity noise comes from its own stream, spawned off the episode
+        # generator without drawing from it.  Wind, IMU, position-fix, baro and
+        # magnetometer noise therefore stay identical for a given seed whether
+        # or not the velocity measurement is on (paired comparisons).
+        self._vel_rng = rng.spawn(1)[0] if c.gps_velocity else None
 
     def sample(
         self,
@@ -130,6 +145,7 @@ class RealisticSensorSuite:
         dt: float,
         rng: np.random.Generator,
         mag_body_true: np.ndarray | None = None,
+        vel_true: np.ndarray | None = None,
     ) -> SensorReading:
         c = self.config
         # Bias random walk (per sqrt(dt)).
@@ -149,11 +165,20 @@ class RealisticSensorSuite:
         )
 
         gps_pos = None
+        gps_vel = None
         if t - self._last_gps_t >= 1.0 / c.gps_hz - 1e-9:
             self._last_gps_t = t
             gps_pos = np.asarray(pos_true, dtype=float) + rng.normal(
                 0.0, c.gps_noise, 3
             )
+            if c.gps_velocity:
+                if vel_true is None or self._vel_rng is None:
+                    raise ValueError(
+                        "gps_velocity is on: call reset() first and pass vel_true"
+                    )
+                gps_vel = np.asarray(vel_true, dtype=float) + self._vel_rng.normal(
+                    0.0, c.gps_vel_noise, 3
+                )
 
         baro_alt = None
         if t - self._last_baro_t >= 1.0 / c.baro_hz - 1e-9:
@@ -168,5 +193,5 @@ class RealisticSensorSuite:
 
         return SensorReading(
             accel_body=accel, gyro_body=gyro, gps_pos=gps_pos,
-            baro_alt=baro_alt, dt=dt, mag_body=mag,
+            baro_alt=baro_alt, dt=dt, mag_body=mag, gps_vel=gps_vel,
         )

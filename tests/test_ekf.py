@@ -13,7 +13,11 @@ from rocketsim.navigation import (  # noqa: E402
     CoupledEkfStateEstimator,
     EkfStateEstimator,
 )
-from rocketsim.navigation.sensors import SensorReading  # noqa: E402
+from rocketsim.navigation.sensors import (  # noqa: E402
+    ImuGpsBaroConfig,
+    RealisticSensorSuite,
+    SensorReading,
+)
 
 _G = 9.80665
 
@@ -105,6 +109,87 @@ def test_coupled_ekf_outputs_full_state_vector():
     s = ekf.reset(_mekf_reading(np.array([1.0, 0.0, 0.0, 0.0]), gps=np.zeros(3), baro=0.0))
     assert s.shape == (dyn.STATE_DIM,)
     assert abs(np.linalg.norm(s[dyn.QUAT]) - 1.0) < 1e-6
+
+
+def _suite_readings(gps_velocity, seed=3, steps=60, dt=0.02):
+    """Run the sensor suite on a fixed trajectory; return the readings plus one
+    draw from the episode generator taken afterwards (its stream position)."""
+    rng = np.random.default_rng(seed)
+    suite = RealisticSensorSuite(ImuGpsBaroConfig(gps_velocity=gps_velocity))
+    suite.reset(rng)
+    vel = np.array([0.4, -0.2, -1.0])
+    out = []
+    for k in range(steps):
+        t = k * dt
+        out.append(
+            suite.sample(
+                t, np.array([0.0, 0.0, _G]), np.zeros(3), vel * t, dt, rng,
+                mag_body_true=np.array([1.0, 0.0, 0.0]), vel_true=vel,
+            )
+        )
+    return out, vel, rng.normal()
+
+
+def test_gps_velocity_is_off_by_default_and_comes_with_the_fix():
+    off, _, _ = _suite_readings(False)
+    assert all(r.gps_vel is None for r in off)
+    on, vel, _ = _suite_readings(True)
+    for r in on:
+        assert (r.gps_vel is None) == (r.gps_pos is None)
+    got = np.array([r.gps_vel for r in on if r.gps_vel is not None])
+    assert len(got) == 6  # 5 Hz over 1.2 s
+    assert np.all(np.abs(got - vel) < 0.5) and np.abs(got - vel).max() > 1e-3
+
+
+def test_gps_velocity_leaves_the_other_noise_untouched():
+    """Same seed -> identical IMU / position / baro / mag noise, and the episode
+    generator ends at the same place, with or without the velocity."""
+    off, _, tail_off = _suite_readings(False)
+    on, _, tail_on = _suite_readings(True)
+    assert tail_off == tail_on
+    for a, b in zip(off, on):
+        assert np.array_equal(a.accel_body, b.accel_body)
+        assert np.array_equal(a.gyro_body, b.gyro_body)
+        assert np.array_equal(a.mag_body, b.mag_body)
+        assert a.baro_alt == b.baro_alt
+        assert (a.gps_pos is None) == (b.gps_pos is None)
+        if a.gps_pos is not None:
+            assert np.array_equal(a.gps_pos, b.gps_pos)
+
+
+def _coast_velocity_error(with_velocity, seed=0, steps=150, dt=0.02):
+    """Level vehicle drifting at constant velocity with a biased accelerometer;
+    return the velocity error of the estimate at the end."""
+    rng = np.random.default_rng(seed)
+    q = np.array([1.0, 0.0, 0.0, 0.0])
+    vel = np.array([0.5, -0.3, 0.0])
+    bias = np.array([0.15, -0.15, 0.0])
+    ekf = CoupledEkfStateEstimator(mass=2.5)
+
+    def reading(k):
+        fix = k % 10 == 0  # 5 Hz
+        pos = vel * (k * dt)
+        return SensorReading(
+            accel_body=np.array([0.0, 0.0, _G]) + bias + rng.normal(0.0, 0.25, 3),
+            gyro_body=rng.normal(0.0, 0.02, 3),
+            gps_pos=pos + rng.normal(0.0, 0.10, 3) if fix else None,
+            baro_alt=None, dt=dt, mag_body=np.array([1.0, 0.0, 0.0]),
+            gps_vel=(vel + rng.normal(0.0, 0.10, 3)) if (fix and with_velocity) else None,
+        )
+
+    ekf.reset(reading(0))
+    for k in range(1, steps):
+        ekf.update(reading(k))
+    return float(np.linalg.norm(ekf.state()[dyn.VEL] - vel))
+
+
+def test_coupled_ekf_velocity_fix_tightens_velocity():
+    """Fusing the GPS velocity gives a smaller velocity error than position
+    fixes alone (averaged over seeds)."""
+    without = np.mean([_coast_velocity_error(False, seed=s) for s in range(8)])
+    with_v = np.mean([_coast_velocity_error(True, seed=s) for s in range(8)])
+    assert with_v < 0.15
+    assert with_v < 0.7 * without
 
 
 if __name__ == "__main__":

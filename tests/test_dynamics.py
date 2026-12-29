@@ -248,6 +248,54 @@ def test_rcs_lateral_force_dominates_commanded_axis():
     assert abs(fx) > 5.0 * abs(fy)  # +x command barely leaks into +y
 
 
+
+def _axis_quat(axis, deg):
+    a = np.deg2rad(deg) / 2.0
+    ax = np.asarray(axis, dtype=float)
+    ax = ax / np.linalg.norm(ax)
+    return np.array([np.cos(a), *(np.sin(a) * ax)])
+
+
+def test_twist_about_z_reads_long_axis_rotation_only():
+    """twist_about_z = how far the body has turned about its long (z)
+    axis.  Tilting about x or y must not show up in it."""
+    assert abs(quat.twist_about_z(_axis_quat([0, 0, 1], 30)) - np.deg2rad(30)) < 1e-12
+    assert abs(quat.twist_about_z(_axis_quat([1, 0, 0], 5))) < 1e-12
+    assert abs(quat.twist_about_z(_axis_quat([0, 1, 0], 5))) < 1e-12
+    # turned 30 deg about z, then tilted 5 deg about the body's own x
+    q = quat.quat_mult(_axis_quat([0, 0, 1], 30), _axis_quat([1, 0, 0], 5))
+    assert abs(quat.twist_about_z(q) - np.deg2rad(30)) < 1e-12
+    # 190 deg is reported the short way round, and -q is the same attitude
+    assert abs(quat.twist_about_z(_axis_quat([0, 0, 1], 190)) - np.deg2rad(-170)) < 1e-12
+    assert abs(quat.twist_about_z(-q) - np.deg2rad(30)) < 1e-12
+    assert abs(quat.wrap_pi(np.deg2rad(350)) - np.deg2rad(-10)) < 1e-12
+
+
+def test_roll_controllers_act_on_heading_not_on_tilt():
+    """The roll loops (side fans and exhaust vane) must push back when
+    the body has turned about its long axis and stay quiet when it is
+    only tilted.  (Before 2026-12-29 they read the tilt about x.)"""
+    from rocketsim.controllers import RcsWrapper, RollPIDWrapper
+    from rocketsim.dynamics import Command
+
+    v, env = _rcs_vehicle(), Environment()
+    inner = lambda t, s: Command(throttle=0.6, gimbal_x=0.0, gimbal_y=0.0)  # noqa: E731
+
+    def outputs(q):
+        s = dyn.initial_state(thrust=v.mass * env.gravity)
+        s[dyn.QUAT] = q
+        rcs = RcsWrapper(inner, v, env)(0.0, s).rcs_mz
+        vane = RollPIDWrapper(inner, v, env)(0.0, s).roll_cmd
+        return rcs, vane
+
+    rcs, vane = outputs(_axis_quat([0, 0, 1], 10))   # turned +10 deg
+    assert abs(rcs - (-6.0 * np.deg2rad(10))) < 1e-9  # kp_roll * error
+    assert vane < -0.5
+    for axis in ([1, 0, 0], [0, 1, 0]):               # tilted only
+        rcs, vane = outputs(_axis_quat(axis, 5))
+        assert abs(rcs) < 1e-12 and abs(vane) < 1e-12
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
