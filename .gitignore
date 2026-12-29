@@ -10,3 +10,9 @@ runs/
 
 # Optuna tuning SQLite DBs (reproducible; best params live in docs/)
 .tuning/
+
+# CAD: layout what-if cache, FreeCAD backups/logs, render marker (all regenerable)
+cad/model/layouts/
+*.FCBak
+cad/model/freecad_gui.log
+cad/model/views/done.txt

@@ -1,0 +1,257 @@
+{
+  "note": "placeholder parts: class-typical sizes and weights, not measured",
+  "leg_azimuth0_deg": 0.0,
+  "cad": {
+    "mass_no_rcs": 2.69,
+    "mass_with_rcs": 3.09,
+    "cg_above_pivot_no_rcs_m": 0.3822,
+    "cg_above_pivot_with_rcs_m": 0.3823,
+    "cg_off_axis_mm": [
+      1.0,
+      1.59
+    ],
+    "inertia_no_rcs": [
+      0.31601,
+      0.31672,
+      0.00979
+    ],
+    "inertia_with_rcs": [
+      0.31791,
+      0.31862,
+      0.01355
+    ],
+    "products_with_rcs": {
+      "Ixy": 5e-06,
+      "Ixz": 0.00243,
+      "Iyz": 0.001861
+    }
+  },
+  "sim": {
+    "mass_no_rcs": 2.5,
+    "mass_with_rcs": 2.9,
+    "engine_offset": 0.45,
+    "inertia_no_rcs": [
+      0.12,
+      0.12,
+      0.004
+    ],
+    "inertia_with_rcs": [
+      0.12288,
+      0.12288,
+      0.00976
+    ],
+    "max_thrust": 40.0,
+    "foot_radius": 0.25,
+    "foot_below_pivot": 0.1
+  },
+  "derived": {
+    "thrust_to_weight": 1.32,
+    "thrust_line_offset_deg": 0.281,
+    "cg_height_above_ground_m": 0.4823,
+    "static_tip_angle_deg": 20.13,
+    "overall_height_m": 1.065,
+    "rcs_ring_z_mm": 382,
+    "intake_gap_mm": 74.0,
+    "intake_side_area_over_fan_area": 4.31,
+    "fan_exit_above_ground_mm": 55.0
+  },
+  "checks": {
+    "static_overlaps": [
+      [
+        "Gimbal_yoke",
+        "Leg_1",
+        154.1
+      ],
+      [
+        "Gimbal_yoke",
+        "Leg_3",
+        154.1
+      ]
+    ],
+    "gimbal_overlaps": [],
+    "gimbal_min_clearance_mm": 10.0,
+    "gimbal_min_clearance_between": [
+      "Gimbal_inner_ring",
+      "Servo_inner_axis",
+      -12.0,
+      0.0
+    ],
+    "gimbal_lowest_point_above_ground_mm": 41.6
+  },
+  "parts": [
+    {
+      "name": "Body_tube",
+      "group": "structure",
+      "mass_kg": 0.35,
+      "note": "carbon tube 100 x 1 x 720"
+    },
+    {
+      "name": "Nose",
+      "group": "structure",
+      "mass_kg": 0.06,
+      "note": "printed shell"
+    },
+    {
+      "name": "Thrust_plate",
+      "group": "structure",
+      "mass_kg": 0.06,
+      "note": "6 mm plate"
+    },
+    {
+      "name": "Avionics_plate",
+      "group": "structure",
+      "mass_kg": 0.035,
+      "note": "4 mm plate"
+    },
+    {
+      "name": "Battery_plate",
+      "group": "structure",
+      "mass_kg": 0.035,
+      "note": "4 mm plate"
+    },
+    {
+      "name": "Top_plate",
+      "group": "structure",
+      "mass_kg": 0.035,
+      "note": "4 mm plate"
+    },
+    {
+      "name": "EDF_shroud",
+      "group": "edf",
+      "mass_kg": 0.14,
+      "note": "90 mm fan housing + stator"
+    },
+    {
+      "name": "EDF_motor",
+      "group": "edf",
+      "mass_kg": 0.29,
+      "note": "inrunner motor"
+    },
+    {
+      "name": "EDF_rotor",
+      "group": "edf",
+      "mass_kg": 0.09,
+      "note": "12-blade rotor (drawn as a disc)"
+    },
+    {
+      "name": "Gimbal_inner_ring",
+      "group": "gimbal",
+      "mass_kg": 0.03,
+      "note": "clamps the fan, pivots about y"
+    },
+    {
+      "name": "Gimbal_outer_ring",
+      "group": "gimbal",
+      "mass_kg": 0.045,
+      "note": "pivots about x"
+    },
+    {
+      "name": "Gimbal_yoke",
+      "group": "gimbal",
+      "mass_kg": 0.075,
+      "note": "fixed frame under the tube"
+    },
+    {
+      "name": "Servo_outer_axis",
+      "group": "servo",
+      "mass_kg": 0.06,
+      "note": "on the yoke, drives the outer ring"
+    },
+    {
+      "name": "Servo_inner_axis",
+      "group": "servo",
+      "mass_kg": 0.06,
+      "note": "on the outer ring, drives the inner ring"
+    },
+    {
+      "name": "Battery_6S_5000",
+      "group": "power",
+      "mass_kg": 0.78,
+      "note": "6S 5000 mAh LiPo"
+    },
+    {
+      "name": "ESC_120A",
+      "group": "power",
+      "mass_kg": 0.16,
+      "note": "main fan speed controller"
+    },
+    {
+      "name": "Flight_controller",
+      "group": "avionics",
+      "mass_kg": 0.045,
+      "note": "STM32F407G-DISC1 board"
+    },
+    {
+      "name": "BEC_receiver",
+      "group": "avionics",
+      "mass_kg": 0.04,
+      "note": "5 V regulator + radio"
+    },
+    {
+      "name": "GPS",
+      "group": "avionics",
+      "mass_kg": 0.02,
+      "note": "GPS module under the nose"
+    },
+    {
+      "name": "Wire_harness",
+      "group": "avionics",
+      "mass_kg": 0.08,
+      "note": "wiring, drawn as one bundle"
+    },
+    {
+      "name": "Leg_1",
+      "group": "legs",
+      "mass_kg": 0.05,
+      "note": "carbon tube 10 x 1 + foot ball + bracket"
+    },
+    {
+      "name": "Leg_2",
+      "group": "legs",
+      "mass_kg": 0.05,
+      "note": "carbon tube 10 x 1 + foot ball + bracket"
+    },
+    {
+      "name": "Leg_3",
+      "group": "legs",
+      "mass_kg": 0.05,
+      "note": "carbon tube 10 x 1 + foot ball + bracket"
+    },
+    {
+      "name": "Leg_4",
+      "group": "legs",
+      "mass_kg": 0.05,
+      "note": "carbon tube 10 x 1 + foot ball + bracket"
+    },
+    {
+      "name": "RCS_clamp_ring",
+      "group": "rcs",
+      "mass_kg": 0.12,
+      "note": "ring that holds the four booms (+ wiring)"
+    },
+    {
+      "name": "RCS_fan_1",
+      "group": "rcs",
+      "mass_kg": 0.07,
+      "note": "40 mm side fan, canted 20 deg, + boom + small ESC"
+    },
+    {
+      "name": "RCS_fan_2",
+      "group": "rcs",
+      "mass_kg": 0.07,
+      "note": "40 mm side fan, canted 20 deg, + boom + small ESC"
+    },
+    {
+      "name": "RCS_fan_3",
+      "group": "rcs",
+      "mass_kg": 0.07,
+      "note": "40 mm side fan, canted 20 deg, + boom + small ESC"
+    },
+    {
+      "name": "RCS_fan_4",
+      "group": "rcs",
+      "mass_kg": 0.07,
+      "note": "40 mm side fan, canted 20 deg, + boom + small ESC"
+    }
+  ]
+}
