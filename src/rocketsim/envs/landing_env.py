@@ -23,6 +23,7 @@ import numpy as np
 from gymnasium import spaces
 
 from .. import dynamics as dyn
+from .. import quaternion as quat
 from ..dynamics import Command
 from ..vehicle import Environment, edf_testbed
 from ..scenarios import LandingScenario, calm
@@ -45,6 +46,8 @@ class LandingEnv(gym.Env):
         residual_scale: float = 0.4,
         n_stack: int = 1,
         obs_noise: float = 0.0,
+        realistic_sensors: bool = False,
+        gps_velocity: bool = False,
         seed: int | None = None,
     ):
         super().__init__()
@@ -56,6 +59,32 @@ class LandingEnv(gym.Env):
         # out over frames. obs_noise scales the baseline measurement stds.
         self.obs_noise = obs_noise
         self.measured = None
+        # Realistic sensor suite (IMU + intermittent position fix + baro).
+        # When on, the env also exposes ``self.sensor_reading`` each step for
+        # the EKF estimator; the full-state ``self.measured`` path is left
+        # intact so the low-pass estimator / residual base PID still work.
+        # Divert is implemented as a re-origin of the (pad-relative) stored
+        # position.  That teleports the position *coordinate*, which a
+        # model-based estimator (EKF) cannot reconcile.  We accumulate the
+        # total teleport here so the GPS sensor can be fed the *continuous*
+        # (un-teleported) position — moving the divert discontinuity out of
+        # the sensor/estimator path and into the controller's setpoint
+        # (where it belongs: the target moved, the vehicle didn't teleport).
+        self._pad_shift_accum = np.zeros(3)
+        self.realistic_sensors = realistic_sensors
+        if realistic_sensors:
+            from ..navigation.sensors import ImuGpsBaroConfig, RealisticSensorSuite
+
+            # gps_velocity: the GPS fix also carries the receiver's Doppler
+            # velocity (see navigation/sensors.py).
+            self.sensors = RealisticSensorSuite(
+                ImuGpsBaroConfig(gps_velocity=gps_velocity)
+            )
+        else:
+            if gps_velocity:
+                raise ValueError("gps_velocity needs realistic_sensors=True")
+            self.sensors = None
+        self.sensor_reading = None
         # Residual RL: the PID baseline produces the action; the policy only adds
         # a bounded correction (residual_scale * action). The policy thus starts
         # from PID's behavior and learns just the gust-precision it misses.
@@ -83,7 +112,19 @@ class LandingEnv(gym.Env):
         self.n_stack = max(1, int(n_stack))
         self._frames: deque | None = None
 
-        self.action_space = spaces.Box(-1.0, 1.0, shape=(3,), dtype=np.float32)
+        # 4-dim action: [throttle (-1..1 -> 0..1), gimbal_x, gimbal_y, roll_cmd]
+        # The 4th channel feeds the optional exhaust-vane roll torque
+        # (Vehicle.edf_vane_torque_max); when the vane is disabled the
+        # value is ignored, so 4-dim works on vanilla EDFs too.
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(4,), dtype=np.float32)
+        # RCS fan-array action channels are added (action dim 4 -> 9) only
+        # when make_landing_env(edf_rcs=True) calls _enable_rcs_action.
+        # The extra channels carry the desired RCS wrench, normalized by
+        # these reference scales so the [-1,1] Box round-trips physical
+        # units losslessly within the array's authority.
+        self.rcs_enabled = False
+        self.rcs_force_ref = 12.0  # N  (loose upper bound on lateral authority)
+        self.rcs_torque_ref = 2.0  # N·m (loose upper bound on roll authority)
         high = np.full(13 * self.n_stack, np.inf, dtype=np.float32)
         self.observation_space = spaces.Box(-high, high, dtype=np.float32)
 
@@ -92,6 +133,24 @@ class LandingEnv(gym.Env):
         self.state = dyn.initial_state()
         self.t = 0.0
         self._prev_gimbal = np.zeros(2)
+
+    # --- physics hooks ------------------------------------------------------
+    # The plant lives behind these three methods so a second physics engine
+    # can stand in for the built-in equations (see envs/mujoco_env.py).  The
+    # defaults ARE the original rocketsim behavior.
+
+    def _on_reset(self) -> None:
+        """Called once per episode after ``self.state`` / ``self.vehicle`` are sampled."""
+
+    def _integrate(self, applied: np.ndarray, wind: np.ndarray, fext: np.ndarray) -> np.ndarray:
+        """Advance the true state by one ``sim_dt`` under the applied command."""
+        return dyn.rk4_step(
+            self.state, applied, self.sim_dt, self.vehicle, self.world, wind, fext
+        )
+
+    def _check_done(self) -> tuple[bool, str]:
+        """Episode termination for the current ``self.state`` / ``self.t``."""
+        return self.scenario.check_done(self.state, self.t)
 
     # --- helpers ------------------------------------------------------------
 
@@ -143,19 +202,56 @@ class LandingEnv(gym.Env):
         self._frames = deque([raw] * self.n_stack, maxlen=self.n_stack)
         return np.concatenate(list(self._frames)).astype(np.float32)
 
+    def _enable_rcs_action(self) -> None:
+        """Switch the action space to 9-dim so the RCS wrench channels
+        round-trip through action_to_command / command_to_action."""
+        self.rcs_enabled = True
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(9,), dtype=np.float32)
+
     def action_to_command(self, action: np.ndarray) -> Command:
         a = np.clip(action, -1.0, 1.0)
         throttle = float((a[0] + 1.0) / 2.0)
         gx = float(a[1] * self.base.gimbal_limit)
         gy = float(a[2] * self.base.gimbal_limit)
-        return Command(throttle=throttle, gimbal_x=gx, gimbal_y=gy)
+        # The 4th channel is the raw roll vane command in [-1, 1].  Older
+        # 3-element actions (e.g. from RL models trained before vane
+        # support) default to roll 0 so they still work.
+        roll_cmd = float(a[3]) if a.shape[0] > 3 else 0.0
+        # Channels 4..8 are the RCS wrench, de-normalized back to physical
+        # units.  Absent (short action) -> zero, so non-RCS envs are
+        # unaffected and the array is a no-op.
+        f, m = self.rcs_force_ref, self.rcs_torque_ref
+        rcs_fx = float(a[4] * f) if a.shape[0] > 4 else 0.0
+        rcs_fy = float(a[5] * f) if a.shape[0] > 5 else 0.0
+        rcs_mz = float(a[6] * m) if a.shape[0] > 6 else 0.0
+        rcs_mx = float(a[7] * m) if a.shape[0] > 7 else 0.0
+        rcs_my = float(a[8] * m) if a.shape[0] > 8 else 0.0
+        return Command(
+            throttle=throttle, gimbal_x=gx, gimbal_y=gy, roll_cmd=roll_cmd,
+            rcs_fx=rcs_fx, rcs_fy=rcs_fy, rcs_mz=rcs_mz,
+            rcs_mx=rcs_mx, rcs_my=rcs_my,
+        )
 
     def command_to_action(self, cmd: Command) -> np.ndarray:
         """Inverse map, so a PID controller can be evaluated through this env."""
         a0 = 2.0 * cmd.throttle - 1.0
         a1 = cmd.gimbal_x / self.base.gimbal_limit
         a2 = cmd.gimbal_y / self.base.gimbal_limit
-        return np.clip(np.array([a0, a1, a2], dtype=np.float32), -1.0, 1.0)
+        a3 = float(cmd.roll_cmd)
+        if not self.rcs_enabled:
+            return np.clip(
+                np.array([a0, a1, a2, a3], dtype=np.float32), -1.0, 1.0
+            )
+        f, m = self.rcs_force_ref, self.rcs_torque_ref
+        return np.clip(
+            np.array(
+                [a0, a1, a2, a3,
+                 cmd.rcs_fx / f, cmd.rcs_fy / f,
+                 cmd.rcs_mz / m, cmd.rcs_mx / m, cmd.rcs_my / m],
+                dtype=np.float32,
+            ),
+            -1.0, 1.0,
+        )
 
     # --- gym API ------------------------------------------------------------
 
@@ -170,7 +266,23 @@ class LandingEnv(gym.Env):
         # Divert one-shot guard. Set True after the pad-shift event fires so
         # subsequent steps don't re-translate the state.
         self._pad_shifted = False
+        self._pad_shift_accum = np.zeros(3)
+        self._on_reset()
         self.measured = self._measure()
+        if self.sensors is not None:
+            # Static initial alignment: at rest the accelerometer reads +g
+            # along world-up expressed in the body frame (the standard
+            # pre-flight leveling reference).
+            self.sensors.reset(self._rng)
+            R = quat.quat_to_rotmat(self.state[dyn.QUAT])
+            accel0 = R.T @ np.array([0.0, 0.0, self.world.gravity])
+            mag_ref = np.asarray(self.sensors.config.mag_ref, dtype=float)
+            self.sensor_reading = self.sensors.sample(
+                self.t, accel0, self.state[dyn.OMEGA],
+                self.state[dyn.POS] + self._pad_shift_accum,
+                self.control_dt, self._rng, mag_body_true=R.T @ mag_ref,
+                vel_true=self.state[dyn.VEL],
+            )
         self._prev_phi = self.scenario.potential(self.state)
         if self.residual:
             from ..controllers import LandingPID
@@ -187,17 +299,31 @@ class LandingEnv(gym.Env):
         target_gimbal = np.array([cmd.gimbal_x, cmd.gimbal_y])
         max_delta = self.vehicle.gimbal_rate_limit * self.sim_dt
 
+        # For the IMU accelerometer: the specific force over this control step
+        # is the velocity change (gravity removed below) — no force-model
+        # duplication needed.
+        vel_before = self.state[dyn.VEL].copy()
+        t_before = self.t
+
         reason = ""
         for _ in range(self.n_sub):
             delta = np.clip(target_gimbal - self._prev_gimbal, -max_delta, max_delta)
             self._prev_gimbal = self._prev_gimbal + delta
-            applied = np.array([cmd.throttle, self._prev_gimbal[0], self._prev_gimbal[1]])
+            applied = np.array([
+                cmd.throttle,
+                self._prev_gimbal[0],
+                self._prev_gimbal[1],
+                cmd.roll_cmd,
+                cmd.rcs_fx,
+                cmd.rcs_fy,
+                cmd.rcs_mz,
+                cmd.rcs_mx,
+                cmd.rcs_my,
+            ])
 
             wind, fext = self.disturbance.step(self.t, self.sim_dt, self._rng)
             prev_t = self.t
-            self.state = dyn.rk4_step(
-                self.state, applied, self.sim_dt, self.vehicle, self.world, wind, fext
-            )
+            self.state = self._integrate(applied, wind, fext)
             self.t += self.sim_dt
             # In-flight pad shift (divert scenario). If t just crossed the
             # shift moment, rigidly translate the stored POS so subsequent
@@ -210,15 +336,34 @@ class LandingEnv(gym.Env):
                 and not self._pad_shifted
                 and prev_t < shift_t <= self.t
             ):
-                self.state[dyn.POS][:2] -= np.asarray(
-                    self.scenario.pad_shift_delta_xy, dtype=float
-                )
+                delta_xy = np.asarray(self.scenario.pad_shift_delta_xy, dtype=float)
+                self.state[dyn.POS][:2] -= delta_xy
+                # Track the cumulative teleport so the GPS can be given the
+                # continuous position (state + accum = un-teleported).
+                self._pad_shift_accum[:2] += delta_xy
                 self._pad_shifted = True
-            done, reason = self.scenario.check_done(self.state, self.t)
+            done, reason = self._check_done()
             if done:
                 break
 
         self.measured = self._measure()  # noisy measurement for obs + next-step PID
+
+        if self.sensors is not None:
+            # World acceleration over the step (incl. gravity) by finite diff;
+            # the accelerometer measures specific force = a_world + g_up,
+            # rotated into the (post-step) body frame.
+            dt_elapsed = max(self.t - t_before, self.sim_dt)
+            a_world = (self.state[dyn.VEL] - vel_before) / dt_elapsed
+            g_up = np.array([0.0, 0.0, self.world.gravity])
+            R = quat.quat_to_rotmat(self.state[dyn.QUAT])
+            accel_body = R.T @ (a_world + g_up)
+            mag_ref = np.asarray(self.sensors.config.mag_ref, dtype=float)
+            self.sensor_reading = self.sensors.sample(
+                self.t, accel_body, self.state[dyn.OMEGA],
+                self.state[dyn.POS] + self._pad_shift_accum,
+                dt_elapsed, self._rng, mag_body_true=R.T @ mag_ref,
+                vel_true=self.state[dyn.VEL],
+            )
 
         # Potential-difference shaping (Phi' - Phi): a fixed point gives ZERO
         # shaping, so hovering can't farm reward. A small step penalty actively
@@ -241,6 +386,16 @@ def make_landing_env(
     difficulty: str = "calm",
     edf_roll: bool = False,
     edf_roll_scale: float = 1.0,
+    edf_vane: bool = False,
+    edf_vane_torque_max: float = 0.5,
+    edf_rcs: bool = False,
+    rcs_radius: float = 0.12,
+    rcs_cant_deg: float = 20.0,
+    rcs_fan_max: float = 3.0,
+    rcs_reversible: bool = True,
+    rcs_array_mass: float = 0.4,
+    physics: str = "rocketsim",
+    vehicle_overrides: dict | None = None,
     **kwargs,
 ) -> LandingEnv:
     """Factory: difficulty in
@@ -274,10 +429,46 @@ def make_landing_env(
         # divert composed with the hard IC + hard disturbance preset.
         dist, rand = D.hard()
         scenario = LandingScenario.divert_hard()
+    elif difficulty == "spin":
+        # Vehicle starts with ~286 deg/s body-z spin on top of an
+        # otherwise moderate IC.  Designed to be combined with
+        # edf_roll=True + edf_vane=True so the roll-PID wrapper has
+        # something to damp.
+        dist, rand = D.moderate()
+        scenario = LandingScenario.spin()
     else:
         dist, rand = presets[difficulty]()
         scenario = LandingScenario.hard() if difficulty == "hard" else LandingScenario()
-    env = LandingEnv(scenario=scenario, disturbance=dist, randomization=rand, **kwargs)
+    if physics == "rocketsim":
+        env_cls = LandingEnv
+    elif physics == "mujoco":
+        from .mujoco_env import MujocoLandingEnv
+
+        env_cls = MujocoLandingEnv
+    else:
+        raise ValueError(f"unknown physics: {physics!r} (expected 'rocketsim' or 'mujoco')")
+    env = env_cls(scenario=scenario, disturbance=dist, randomization=rand, **kwargs)
+    if vehicle_overrides:
+        # A nominal vehicle model that does not come from vehicle.py's
+        # defaults -- e.g. cad/layout_model.py (parts layout -> mass,
+        # inertia, lever arm).  It replaces fields of the nominal model, so
+        # the controllers (which read mass / inertia / engine_offset from
+        # it) and the per-episode randomization both start from it.
+        # ``inertia`` may be the three diagonal values.
+        vehicles = [env.base]
+        if env.vehicle is not env.base:
+            vehicles.append(env.vehicle)
+        for v in vehicles:
+            for key, value in vehicle_overrides.items():
+                if not hasattr(v, key):
+                    raise KeyError(f"unknown vehicle field: {key}")
+                if key == "inertia":
+                    value = np.asarray(value, dtype=float)
+                    value = np.diag(value) if value.ndim == 1 else value
+                setattr(v, key, value)
+            v.__post_init__()  # refresh inertia_inv
+        if hasattr(env, "sync_model"):
+            env.sync_model()  # MuJoCo twin: move the airframe to the new CG
     if edf_roll:
         # Enable EDF fan reaction torque + gyroscopic precession on both
         # the controller-facing base vehicle and the simulator's vehicle.
@@ -288,4 +479,51 @@ def make_landing_env(
             v.edf_roll_coeff = 0.012 * scale  # N·m per N thrust
             v.edf_fan_inertia = 1.0e-4 * scale  # kg·m² (effective net spin)
             v.edf_fan_omega_max = 4000.0  # rad/s at max thrust (per fan)
+    if edf_vane:
+        # Equip the vehicle with V-2-style exhaust vanes for active
+        # roll control.  Authority = edf_vane_torque_max * (thrust/Tmax)
+        # in body-z when the controller drives Command.roll_cmd.
+        for v in (env.base, env.vehicle):
+            v.edf_vane_torque_max = float(edf_vane_torque_max)
+    if edf_rcs:
+        # Fit the side-mounted canted RCS fan ring (throttle-independent
+        # roll + direct lateral force).  Geometry lives on the vehicle;
+        # the env switches to a 9-dim action so the wrench channels
+        # round-trip.  sample_vehicle deepcopies base + re-runs
+        # __post_init__, so the array survives reset().
+        from ..vehicle import make_canted_quad
+
+        pos, dirs = make_canted_quad(radius=rcs_radius, cant_deg=rcs_cant_deg)
+        # Mass penalty: the booms+fans+ESCs are NOT free.  Model the array
+        # as point masses at the fan positions, adding both mass (lowers
+        # T/W) and rotational inertia (parallel axis, Σ m·r²).  Symmetric
+        # placement means no CG shift and zero products of inertia, so we
+        # add only the diagonal.  rcs_array_mass=0 recovers the idealized
+        # "free authority" model.
+        if rcs_array_mass > 0.0:
+            n = len(pos)
+            m_fan = rcs_array_mass / n
+            x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+            d_inertia = np.diag(
+                [
+                    float(np.sum(m_fan * (y * y + z * z))),  # I_xx
+                    float(np.sum(m_fan * (x * x + z * z))),  # I_yy
+                    float(np.sum(m_fan * (x * x + y * y))),  # I_zz
+                ]
+            )
+        # env.vehicle IS env.base before the first reset, so dedupe to
+        # avoid adding the mass twice (the increment is not idempotent).
+        vehicles = [env.base]
+        if env.vehicle is not env.base:
+            vehicles.append(env.vehicle)
+        for v in vehicles:
+            v.rcs_fan_positions = pos
+            v.rcs_fan_dirs = dirs
+            v.rcs_fan_max = float(rcs_fan_max)
+            v.rcs_reversible = bool(rcs_reversible)
+            if rcs_array_mass > 0.0:
+                v.mass = v.mass + float(rcs_array_mass)
+                v.inertia = np.asarray(v.inertia, dtype=float) + d_inertia
+            v.__post_init__()  # refresh inertia_inv + rebuild rcs_B
+        env._enable_rcs_action()
     return env

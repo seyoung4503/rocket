@@ -14,6 +14,8 @@ from .mpc import (
     SampledVerticalMPC,
 )
 from .pid import HoverPID
+from .rcs_wrapper import RcsWrapper
+from .roll_wrapper import RollPIDWrapper
 from .scp_6dof_mpc import (
     CvxpyScp6DofMPC,
     CvxpyScpFull6DofMPC,
@@ -36,6 +38,8 @@ from .trajectory_tracker import (
 __all__ = [
     "HoverPID",
     "LandingPID",
+    "RollPIDWrapper",
+    "RcsWrapper",
     "LandingVerticalMPC",
     "SampledVerticalMPC",
     "LandingCvxpyMPC",

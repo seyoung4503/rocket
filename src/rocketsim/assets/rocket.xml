@@ -1,0 +1,60 @@
+<mujoco model="edf_testbed">
+  <!--
+    MuJoCo twin of rocketsim.vehicle.Vehicle (EDF hover/landing testbed).
+
+    Body frame: origin = center of gravity, +z = nose (same as rocketsim).
+    Mass and inertia below are the nominal Vehicle values; MujocoLandingEnv
+    overwrites them every episode from the sampled Vehicle, so the numbers in
+    vehicle.py stay the single source of truth.
+
+    NEW ASSUMPTIONS (not in vehicle.py, chosen 2026-12-28, change freely):
+      - 4 rigid legs, feet 0.25 m from the axis, 0.10 m below the engine
+        (lowest point z = -0.55 in the body frame)
+      - default MuJoCo contact: sliding friction 1.0, no suspension
+    Thrust, drag, wind and all torques are NOT modeled here: they are applied
+    as external forces computed by rocketsim.dynamics.state_derivative.
+  -->
+  <compiler angle="degree"/>
+  <option timestep="0.002" gravity="0 0 -9.80665" integrator="RK4"/>
+
+  <visual>
+    <global offwidth="960" offheight="720"/>
+    <headlight ambient="0.45 0.45 0.45" diffuse="0.6 0.6 0.6" specular="0 0 0"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" width="256" height="256"
+             rgb1="0.93 0.95 0.97" rgb2="0.72 0.79 0.87"/>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.86 0.88 0.90" rgb2="0.78 0.81 0.84"/>
+    <material name="grid" texture="grid" texrepeat="1 1" texuniform="true" reflectance="0"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 8" dir="0 0 -1" diffuse="0.5 0.5 0.5"/>
+    <geom name="floor" type="plane" size="0 0 0.05" material="grid"/>
+    <!-- landing target: radius = LandingScenario.max_touchdown_offset (visual only) -->
+    <geom name="pad" type="cylinder" size="0.5 0.001" pos="0 0 0.001"
+          rgba="0.08 0.39 0.72 0.35" contype="0" conaffinity="0"/>
+
+    <body name="rocket" pos="0 0 0.55">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0" mass="2.5" diaginertia="0.12 0.12 0.004"/>
+
+      <geom name="tube" type="cylinder" fromto="0 0 -0.37 0 0 0.35" size="0.05" rgba="0.93 0.94 0.96 1"/>
+      <geom name="nose" type="ellipsoid" pos="0 0 0.35" size="0.05 0.05 0.12" rgba="0.93 0.94 0.96 1"/>
+      <geom name="edf" type="cylinder" fromto="0 0 -0.45 0 0 -0.37" size="0.056" rgba="0.08 0.39 0.72 1"/>
+
+      <geom name="leg1" type="capsule" fromto=" 0.05  0    -0.30   0.25  0    -0.535" size="0.008" rgba="0.3 0.33 0.36 1"/>
+      <geom name="leg2" type="capsule" fromto=" 0     0.05 -0.30   0     0.25 -0.535" size="0.008" rgba="0.3 0.33 0.36 1"/>
+      <geom name="leg3" type="capsule" fromto="-0.05  0    -0.30  -0.25  0    -0.535" size="0.008" rgba="0.3 0.33 0.36 1"/>
+      <geom name="leg4" type="capsule" fromto=" 0    -0.05 -0.30   0    -0.25 -0.535" size="0.008" rgba="0.3 0.33 0.36 1"/>
+      <geom name="foot1" type="sphere" pos=" 0.25  0    -0.535" size="0.015" rgba="0.3 0.33 0.36 1"/>
+      <geom name="foot2" type="sphere" pos=" 0     0.25 -0.535" size="0.015" rgba="0.3 0.33 0.36 1"/>
+      <geom name="foot3" type="sphere" pos="-0.25  0    -0.535" size="0.015" rgba="0.3 0.33 0.36 1"/>
+      <geom name="foot4" type="sphere" pos=" 0    -0.25 -0.535" size="0.015" rgba="0.3 0.33 0.36 1"/>
+
+      <site name="engine" pos="0 0 -0.45" size="0.012" rgba="0.9 0.45 0.1 1"/>
+    </body>
+  </worldbody>
+</mujoco>

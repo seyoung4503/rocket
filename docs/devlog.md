@@ -608,4 +608,278 @@ Step 1 → Step 2 **hard +8pp, noisy +6pp**. 모든 landed_fail 카테고리에�
 
 자료: `docs/2026-05-29_2203_v1_scp_full_results.md` (raw), `docs/2026-05-29_2212_v1_scp_full_analysis.md`, `docs/2026-05-29_2222_v1_edf_roll_implementation.md`.
 
+## 2026-06-01 14:38 (KST) — Roll-PID 자동 튜닝: worst-case 44% → 50%
+
+핸드오프 백로그 #1 quick win 실행. `actuator` MPC 6 knobs + `RollPIDWrapper` 3 gains (kp/kd/ki_roll) 를 *합동* Optuna 탐색 (`actuator_roll` 타겟 신규). 핵심 인프라 추가: `tune_controller.py` 의 episode 러너에 **EDF 물리 토글** (`--edf-roll --edf-vane ...`) — 안 켜면 cliff 없는 *이상화 시뮬* 을 튜닝하게 되어 roll 채널이 무의미. `tune_controller.py` 는 미머지 PR #3(`automated-tuning`) 에서 가져옴 (roll wrapper 가 있는 PR #4 기반 브랜치 `roll-pid-autotuning` 에서 작업 → 두 인프라 합류 필요).
+
+**Sweep**: 40 trials × 20 ep × {hard,noisy,divert,divert_hard,spin}, `--edf-roll --edf-vane`. objective = mean + 2·min.
+
+**n=50 검증** (진짜 EDF, baseline `actuator_roll` vs `actuator_roll_tuned`):
+
+| | hard | noisy | divert | divert_hard ★ | spin |
+|---|---|---|---|---|---|
+| baseline | 48% | 80% | 86% | **44%** | 98% |
+| tuned | 48% | 78% | **100%** | **50%** | 96% |
+
+worst-case **44 → 50%** (+6pp), divert **86 → 100%** 동반 상승. noisy/spin -2pp 는 n=50 노이즈 (±1 ep). 튜닝 방향: slew_factor↓(0.36, 보수적) + q_final_pos_xy↑(101) + roll ki↑(4.0). divert_hard 병목이 *roll 이 아니라 위치/속도 trade-off* 임을 시사.
+
+**계속 갈 길**: HoverPID 게인 튜닝 (모든 wrapper 공통), scp_warm_tuned + roll 18-param 합체, divert_hard 위치/속도 병목 전용 진단.
+
+자료: `docs/2026-06-01_1438_v1_roll_pid_autotuning.md`.
+
+## 2026-06-01 16:35 (KST) — 캔트 RCS 팬 어레이: worst-case 44% → 72%
+
+**하드웨어 설계 논의 → 구현.** "roll 용 옆면 미니팬이 RCS·자세제어도 겸하면?" 발상에서 출발. 분석: 팬 4개 = wrench 4 DOF 라 Fx,Fy,Mz,Mx,My 전부 독립은 불가. 캔트 쿼드가 {Fx,Fy,Mz} 강하게 + {Mx,My} 약하게 도달 — 사용자 우선순위와 일치. 진짜 가치는 **roll 권한을 메인추력에서 분리 + 기울이지 않는 직접 측방향 병진** (vane 은 권한∝추력 + 측방향은 tilt 경유).
+
+**모델**: `make_canted_quad()` 로 붐 4개(접선+축캔트) → 배분행렬 B(6×4) 사전계산. `state_derivative` 가 desired wrench 를 pinv 분배 + 팬당 clamp → 권한한계/커플링이 물리적으로 emerge. 스로틀 독립. 기본 권한: 측방향 5.6N(0.23g), roll 1.35N·m, Fx 누출 거의 0. `RcsWrapper`: roll PID→mz + 수평 PD→fx/fy(body 회전) + 자세보조(옵션, 기본 OFF). env `edf_rcs=True`→9-dim action. 단위테스트 7개 추가(총 18 통과).
+
+**n=50 검증** (같은 edf_roll 외란, `--edf-roll --edf-vane --edf-rcs`):
+
+| | hard | noisy | divert | divert_hard ★ | spin | worst |
+|---|---|---|---|---|---|---|
+| vane (actuator_roll) | 48 | 80 | 86 | 44 | 98 | **44** |
+| vane tuned | 48 | 78 | 100 | 50 | 96 | 50 |
+| **RCS (actuator_rcs)** | **78** | 84 | 98 | **72** | 100 | **72** |
+
+worst-case **44 → 72% (+28pp)**, *튜닝 없이 / 자세보조 OFF*. hard·divert_hard 폭증 = **위치 스트레스 시나리오** → "직접 측방향 병진이 진짜 병목(위치/속도)을 정조준"한 가설 입증. divert_hard 에서 crash 0 (50/50 지면도달, vane 은 crash_tilt 4).
+
+**Caveat**: 팬 어레이의 *권한* 만 모델, *질량/관성 페널티* 미반영(어레이가 "공짜 질량" 가정). RCS 도 아직 튜닝 전 → 헤드룸 있음.
+
+**계속 갈 길**: RCS 게인 자동튜닝(72→80%+ 예상), 자세보조 ON 실험, 질량 페널티 모델, scp_warm_rcs.
+
+자료: `docs/2026-06-01_1635_v1_rcs_fan_array.md`.
+
+### (17:04 추가) 질량 페널티 반영 + 귀인
+
+`make_landing_env(rcs_array_mass=0.4)`: 붐+팬을 반경 0.12m 점질량 4개로 모델 → mass 2.5→2.9kg, **I_zz 0.004→0.00976 (2.4배)**, T/W 1.63→1.41. 페널티가 *오히려* worst 72→90% 로 올림(직관 반대). 이유: edf_roll 외란 토크는 메인 팬발 *고정 크기* → I_zz 2.4배면 각가속도 절반 → 무거운 기체가 roll 외란에 강함.
+
+**통제 실험으로 귀인** (3-way n=50, worst-case): vane 가벼움 **44** → vane 무거움 **64**(+20, 질량/관성 효과) → RCS 무거움 **90**(+26, 순수 RCS 측방향). 두 요인 반반, RCS 가 더 큼. confound 안 잡았으면 RCS 과대평가할 뻔 — 통제 실험 필수였음. **부수 인사이트**: roll 관성 키우는 것만으로 cliff 완화(플라이휠 설계 방향).
+
+자료 갱신: `docs/2026-06-01_1635_v1_rcs_fan_array.md` §6.
+
+## 2026-06-01 19:49 (KST) — 현실적 센서 + EKF: 90% → 0% (Navigation 이 진짜 병목)
+
+GNC 갭 1순위 구현. full-state 직접측정 → **현실 센서**(body IMU specific force+gyro, bias+walk+noise / GPS 5Hz / baro 10Hz; velocity·attitude 직접측정 안 함) + **EkfStateEstimator**(cascaded: Mahony AHRS + 자이로bias추정 + pos/vel KF + thrust from accel_z). env `realistic_sensors=True`, eval `--estimator ekf`. 가속도계는 속도 유한차분+중력으로 계산. 단위테스트 4개.
+
+**n=30 재측정** (actuator_rcs, `--edf-roll --edf-rcs`): lowpass(이상화) vs ekf(현실) — calm 100→3, moderate 100→3, hard 87→0, divert 100→0, divert_hard 87→0, spin 100→3. **전면 붕괴.**
+
+**진단**: (1) soft-landing 스펙(hspeed<0.5, offset<0.5, tilt<8°)이 EKF 추정오차(vel~0.4-0.8, pos~0.3-1.2m)와 맞먹음 → calm 도 위치/속도 스펙 초과(tilt 은 OK). (2) hard 는 자세 발산까지: **TVC 짐벌이 specific force 방향을 기울여 가속도계 leveling 오염**(크기 gating 으론 못 막음), 폐루프 발산. (3) heading(roll-about-z) 가속도계로 미관측 → magnetometer 필요.
+
+**의미**: 18→90% *모든* 진전이 **완벽한 상태 지식 가정** 하였음 입증. Navigation 이 비행컴퓨터 완성의 진짜 병목. **다음**: 결합 MEKF(자이로bias를 위치잔차로 관측) + magnetometer + 속도센서. 멀티데이 Navigation 본체.
+
+자료: `docs/2026-06-01_1949_v1_realistic_sensors_ekf.md`.
+
+## 2026-06-01 21:09 (KST) — 결합 EKF(MEKF) + 자력계: 0% 붕괴 회복
+
+cascaded EKF 의 짐벌-자세-오염을 **15-state 결합 error-state EKF**[δp,δv,δθ,δbg,δba]로 해결. 가속도계는 propagate 만, **자세는 GPS·자력계 잔차로 보정**(공분산 cross-term) → 짐벌이 가속도계 속여도 자세 안 끌림. **자력계** 추가로 heading(roll-about-z) 관측. eval `--estimator mekf`. 단위테스트 3개.
+
+**n=30** (actuator_rcs, 이상화→cascaded→**결합**): calm 100→3→**97**, moderate 100→3→**87**, hard 87→0→**43**, spin 100→3→**93**, divert 100→0→**0**, divert_hard 87→0→**10**. 추적: att 6-18°→**1.5°**, pos 0.3-0.8→**0.1m**.
+
+**divert 만 0% 잔존**: crash_tilt 25/30. 원인 = divert 가 *pad-relative POS 를 10m 순간이동*으로 구현 → GPS 한 샘플 10m 점프 → 결합 MEKF 가 위치잔차를 자세오차로 일부 귀속 → 오염. **EKF 실패 아니라 시나리오 artifact** (현실 divert 는 타겟이 옮겨지지 vehicle 텔레포트 아님). 수정=divert 를 타겟 shift 로 재모델링(env, 후속).
+
+**의미**: "Navigation 병목" 유지하되, **정통 추정기면 현실 센서서도 대부분 회복**(0→43-97%) 입증. 다음: divert 재모델링, MEKF 튜닝/속도센서. 이제부터 성능은 mekf 와 함께 측정.
+
+자료: `docs/2026-06-01_2109_v1_coupled_mekf.md`.
+
+## 2026-06-02 — divert 를 target-shift 로 수정: MEKF divert 회복
+
+이전 세션 MEKF 의 divert 0%/divert_hard 10% 잔존 문제 해결. 원인은 divert 가 pad-relative 위치를 텔레포트하는 구현 → GPS 한 샘플 10m 점프 → 결합 EKF 가 자세오차로 오해. **수정**: 텔레포트 누적량 `_pad_shift_accum` 추적 → GPS 엔 연속 위치(state+accum), EKF 추정치는 컨트롤러로 줄 때 pad-relative(POS−accum) 변환. 즉 점프를 센서경로에서 컨트롤러 setpoint(목표 이동)로 이전. lowpass/true/measured 경로 불변(회귀 0).
+
+**n=30 결과**: divert **0→67%**, divert_hard **10→47%**. 최종 MEKF(현실 센서) 성적: calm 97 / moderate 87 / hard 43 / divert 67 / divert_hard 47 / spin 93. (이상화 lowpass 87-100 대비 hard·divert_hard 가 갭 — 추정 정밀도 한계, 튜닝/속도센서 여지.)
+
+자료: `docs/2026-06-01_2109_v1_coupled_mekf.md` §4 갱신.
+
+## 2026-06-06 23:13 (KST) — EKF Q/R Optuna 튜닝: worst-case 43% → 60%
+
+결합 MEKF 의 Q/R(신뢰 다이얼: Q=모델 신뢰 sigma_acc/gyro/bg/ba, R=센서 신뢰)을 손으로 찍은 추측값 → Optuna 자동 튜닝. `tune_controller.py` 에 `mekf` 타겟(kind="estimator") 추가 — 고정 actuator_rcs 로 realistic+mekf 경로 80ep 돌려 mean+2×min 점수, TPE 40 trial. best: sigma_acc 0.68 / sigma_gyro 0.013 / sigma_ba 0.18 / **r_scale 2.99(센서를 ~3배 덜 믿음)**. EKF 기본값에 baked-in.
+
+**n=50**: calm 97→100, moderate 87→92, **hard 43→60**, divert 67→82, **divert_hard 47→72**, spin 93→98. worst-case **43→60**. 이상화 상한(87-100)과의 갭 절반으로 축소(hard 44→27pp). 교훈: 자동 튜닝이 비직관적 최적("센서 덜 믿어라") 발견 — 컨트롤러 튜닝 때와 동일.
+
+**다음**: 속도센서(optical flow)로 추가 회복, 컨트롤러를 추정오차에 robust 하게, RCS 게인을 추정기와 함께 재튜닝, STM32 하드웨어.
+
+자료: `docs/2026-06-06_2313_v1_mekf_qr_tuning.md`.
+
+## 2026-12-28 16:46 (KST) — MuJoCo 쌍둥이 시뮬: 6월 수치 검산 + 접지 이후가 처음 보임
+
+6/7 이후 첫 세션. 워크트리 `rocket-mujoco`(브랜치 `mujoco-twin`). 같은 기체를 MuJoCo 에 한 번 더 만들었다. **힘·토크는 `state_derivative` 그대로**(되짚어 `xfrc_applied` 로 주입, 중점법), **운동·접촉·적분만 MuJoCo**. 다리 4개·딱딱한 바닥 추가. `make_landing_env(physics="mujoco")`, eval `--physics mujoco`. `landing_env.py` 는 훅 3개만 추가(동작 불변 — rocketsim 물리로 6월 100/92/60/82/72/98 그대로 재현).
+
+**검산**: 짐벌 5° 0.1초 → 2.3°(손계산 일치), 1 m 낙하 0.452 s, 1초 자유비행에서 두 시뮬 차이 위치 0.004 mm·자세 0.0004°(dt 반 → 차이 1/4).
+
+**n=50** (수식 시뮬 → MuJoCo 같은 판정 / 서 있음까지): calm 100→100/**100**, moderate 92→98/**96**, hard 60→58/**50**, divert 82→80/**80**, divert_hard 72→68/**62**, spin 98→96/**96**. 같은 판정 차이(±3건)는 발이 먼저 닿아 판정 시점이 0.05~0.09초 빠른 탓(경계 건만 뒤집힘).
+
+**새로 보인 것**: 착지 판정 통과 후 넘어지는 건(hard 4/50). 한 건 추적 — 접지 때 추력이 무게만큼 남은 채 엔진 컷, 줄어드는 0.2초 동안 기울어진 짐벌이 기체를 돌림(0.16→0.76 rad/s), 한 발로 선 채 옆 힘 5 N 에 넘어감. 엔진 컷 로직·다리 폭이 설계 변수로 등장.
+
+**주의**: '서 있음' 판정은 멈출 때까지(최대 6초) 본다. 2초로 끊으면 흔들리다 서는 건이 실패로 세어짐.
+
+자료: `docs/2026-12-28_1646_v1_mujoco_twin.md`.
+
+## 2026-12-28 20:59 (KST) — MuJoCo 합격 기준 변경: 접지 판정 통과 + 완전히 섬
+
+Ryan 결정: 접지 판정을 통과하고 넘어진 건은 오탐 → 실패. MuJoCo 물리에서 `info["success"]` = `touchdown_ok`(6월과 같은 접지 숫자 4개) AND `stands`(엔진 끄고 멈춘 뒤 서 있음). 수식 시뮬의 success 와 보상은 그대로. eval 출력은 `success / touchdown ok / fell after ok / standing`.
+
+**n=50 재실행** (수식 시뮬 6월 → MuJoCo 합격, 괄호는 통과 후 넘어진 건): calm 100→**100**(0), moderate 92→**96**(1), hard 60→**50**(4), divert 82→**80**(0), divert_hard 72→**62**(3), spin 98→**96**(0). 오탐 8/300.
+
+**넘어진 8건**: 전부 접지 기울기 4° 이상(접지 판정 통과 250건 기준: 4° 미만 181건 중 0건, 4~8° 69건 중 8건). 7건이 hard 계열. 접지 순간 추력이 무게만큼 남아 있는 것은 전체 공통(중앙값 0.97배)이라 넘어진 건만의 특징이 아님 — 16:46 항목의 한 건 추적은 한 가지 경로일 뿐.
+
+**판정 점검**: 가만히 있는 시간을 0.2초 → 3초로 늘려도 300회 판정 변화 0건. 합격 건의 멈춘 기울기 ≤ 0.03°.
+
+자료: `docs/2026-12-28_1646_v1_mujoco_twin.md` 5절, `out/diag/verdict_breakdown.py`.
+
+## 2026-12-28 21:18 (KST) — 착륙 영상 300개 모음
+
+`scripts/render_mujoco_gallery.py` 추가: 평가와 같은 시드로 6종×50회를 전부 MP4 로(480px, 접지 5초 전~멈춤+1초, 건당 약 50 KB, 합계 15 MB, 16 워커 약 1분). `render_mujoco.py` 는 `render_episode()` 로 나누고 출력 확장자로 GIF/MP4 선택. 영상별 판정은 `out/gallery/clips.json`(합격 242, 실패 58, 그중 통과 후 넘어짐 8 — 평가 수치와 일치). 모음 페이지 원본은 `out/gallery/index.html`(git 밖).
+
+## 2026-12-28 22:31 (KST) — 실패 58건 원인 집계 + 센서 오차 없는 상한 측정
+
+"합격률을 더 올리려면 무엇을 할 수 있나"에 답하기 위한 측정. 로직 변경 없음.
+
+- 실패 58건(현실 센서 + MEKF, `out/gallery/clips.json` 집계): 위치만 초과 13, 옆 속도만 초과 12, 기울기만 초과 12, 둘 이상 초과 9, 통과 후 넘어짐 8, 시간 초과 4. 기준 초과분은 대부분 기준의 1.5배 안(위치 15/20, 옆 속도 16/18, 기울기 15/19).
+- 같은 시드·같은 MuJoCo 로 추정기만 이상화(`--estimator lowpass`, 6월 핸드오프의 "이상화 상한"): 합격 calm 100 / moderate 100 / hard 80 / divert 100 / divert_hard 84 / spin 100 = 282/300. 현실 센서는 242/300(100/96/50/80/62/96).
+- 읽는 법: 실패 58건 중 40건은 센서·추정 오차가 없으면 사라짐(divert 시간 초과 4건 포함). 남는 18건(hard 10, divert_hard 8)은 제어·기체 쪽 한계이고 그중 6건이 통과 후 넘어짐.
+- 결과: `out/eval_mujoco_lowpass.md`, `out/eval_mujoco_lowpass.log`(git 밖).
+
+## 2026-12-29 10:10 (KST) — GPS 속도 측정 추가, 300회 기준으로 전후 측정
+
+Ryan 승인("응") 후 진행. 속도 수단은 GPS 수신기가 위치와 함께 내보내는 도플러 속도로 정함(추가 부품 없음).
+
+**변경**
+- `navigation/sensors.py`: `ImuGpsBaroConfig.gps_velocity`(기본 꺼짐), `gps_vel_noise` 0.10 m/s(축당). 위치 수신과 같은 5 Hz 에 `SensorReading.gps_vel` 로 나감. 속도 잡음은 에피소드 난수에서 갈라 낸 별도 흐름을 써서, 같은 시드면 바람·IMU·위치·기압·자기 잡음이 켜든 끄든 똑같음(짝 비교 가능).
+- `navigation/mekf.py`: `gps_vel` 이 있으면 속도 갱신(필터가 믿는 잡음 0.30, 다른 측정과 같은 약 3배). 첫 수신으로 속도 초기화.
+- `envs/landing_env.py`: `gps_velocity` 옵션. `scripts/evaluate_navigation.py`: `--gps-velocity`.
+- `tests/test_ekf.py`: 3건 추가(기본 꺼짐·수신과 함께 나감 / 다른 잡음 불변 / 속도 오차 감소). 세 테스트 파일 모두 통과.
+- 끈 상태에서 6종×50회 재실행 → 242/300, 이전과 줄 단위로 동일.
+
+**결과 (MuJoCo, actuator_rcs + mekf, 시나리오당 300회 = 시드 0~299, 튜닝 없음)**
+
+| 시나리오 | 위치만 | 위치 + 속도 |
+|---|---:|---:|
+| calm | 300 (100%) | 300 (100%) |
+| moderate | 289 (96%) | 298 (99%) |
+| hard | 175 (58%) | 202 (67%) |
+| divert | 251 (84%) | 295 (98%) |
+| divert_hard | 176 (59%) | 197 (66%) |
+| spin | 289 (96%) | 297 (99%) |
+| 합계 | 1480/1800 (82.2%) | 1589/1800 (88.3%) |
+
+divert 의 시간 초과 30 → 1. 속도 켠 뒤 hard: 접지 판정 통과 220, 그중 넘어짐 18. divert_hard: 224, 27.
+
+**50회 측정은 hard 계열에서 못 믿는다**
+- 같은 시드·같은 바람·같은 센서 잡음에서 제어기 입력만 추정값 ↔ 정답으로 바꿔도 hard 100건 중 23건, divert_hard 25건의 판정이 뒤집힘(`out/diag/ablate_state.py`, n=100).
+- 그 실험에서 정답 상태를 통째로 준 경우 hard 65/100, divert_hard 70/100. 추정값(속도 포함) 60, 67 과 차이가 흔들림 안.
+- 따라서 전날 22:31 항목의 "센서 오차 없을 때 hard 80%, divert_hard 84%"(50회)는 운 좋은 쪽 표본이었음. 실패 58건 중 40건이 센서 탓이라는 읽기는 hard 계열에 대해 과대. 300회 이상화 측정은 대기 중.
+- 접지 전 2초 추정 오차 중앙값(hard, 50회): 옆 속도 0.118 → 0.072 m/s, 수평 위치 0.091 → 0.055 m, 기울기 0.58 → 0.49°. 합격·실패 건의 추정 오차가 같음(0.069 / 0.074 m/s).
+
+**재튜닝**
+- 추정기(Q/R)는 생략: 정답 상태를 줘도 유의한 차이가 없어 얻을 것이 없음.
+- 제어: `scripts/tune_controller.py` 에 `actuator_rcs` 타깃(RCS 옆 방향 PD 3개 + 착륙 게이트 5개), `--physics`, `--gps-velocity`, `--seed-start` 추가. 평가와 겹치지 않는 시드 1000~1099 로 튜닝.
+- 배터리 방전이 빨라(분당 약 2%) 무거운 실험 중단. `out/diag/run_tune.sh` 가 전원 연결을 기다렸다가 튜닝 30회 + 이상화 300회를 돌림.
+
+## 2026-12-29 11:05 (KST) — 이상화 300회 결과, 튜닝 첫 3회, 배터리 사고
+
+**이상화 추정기 300회 (센서 오차 없음, MuJoCo, 시드 0~299)**: calm 300 / moderate 300 / hard 225 (75%) / divert 298 (99%) / divert_hard 228 (76%) / spin 300 = 1651/1800 (91.7%).
+- 위치만 82.2% → 위치+속도 88.3% → 이상화 91.7%.
+- hard 계열에서 속도 측정 뒤에도 이상화와 8~10%p 차이가 남음(hard 67 vs 75, divert_hard 66 vs 76). 10:10 항목의 "정답을 줘도 차이 없음"(100회 짝 비교, +5/+3)보다 큼. 300회 쪽을 기준으로 삼고, 추정기 재튜닝은 "생략"에서 "제어 재튜닝 다음 순서"로 바꿈.
+- 이상화에서도 hard 실패 75건(접지 숫자 초과 51 + 통과 후 넘어짐 24), divert_hard 72건(52 + 20). 남은 실패의 약 3/4 은 센서와 무관.
+
+**제어 튜닝 첫 3회 (튜닝 시드 1000~1099, 시나리오당 100회, 속도 측정 켬)**
+
+| 설정 | hard | divert_hard | divert |
+|---|---:|---:|---:|
+| 기본값 | 56% | 66% | 97% |
+| 더 기다렸다 내려가기 (creep 0.12, tight_frac 0.35, gate_tilt 5°) | 6% | 1% | 0% |
+| 옆 보조 팬 세게 (kp_pos 1.5, kd_pos 3.5, force_clamp 9) | 78% | 78% | 99% |
+
+손으로 고른 후보 2개와 기본값이고 탐색 결과는 아님. 평가 시드 300회 검증 전.
+
+**배터리 사고**: `run_tune.sh` 첫 판은 전원이 빠지고 25% 아래가 되면 튜닝만 죽이고 다음 단계(이상화 300회)를 그대로 시작했음 → 배터리로 6분 돌아 7%까지 내려감. 고친 판은 전원이 빠지거나 20% 아래면 전부 멈추고 스크립트가 끝나며, 전원 + 30% 이상에서만 시작. 튜닝 남은 27회만 대기 중.
+
+## 2026-12-29 15:13 (KST) — 제어 튜닝 28회 완료, 후보 2개 등록, 검증 시작
+
+- **튜닝**: `tune_controller.py actuator_rcs` 가 11:36~12:14 충전기 연결 상태에서 돌아 30회 중 28회 완료
+  (3번·29번은 전원이 빠져 중단). 12:14 충전기가 빠지자 감시 스크립트가 전부 멈추고 종료함(배터리 64%) — 고친 전원 규칙이 의도대로 동작.
+- **튜닝 시드(1000~1099, 100회씩) 상위** — hard / divert_hard / divert:
+  - 기본값 56 / 66 / 97 %
+  - 17번 90 / 88 / 98 % (kp_pos 3.95, kd_pos 5.30, force_clamp 4.90, creep 0.088, tight_frac 0.41, gate_tilt_deg 9.92, gate_speed 1.00, v_min 0.40)
+  - 23번 87 / 91 / 100 % (kp_pos 3.06, kd_pos 6.17, force_clamp 4.30, creep 0.189, tight_frac 0.43, gate_tilt_deg 9.99, gate_speed 0.98, v_min 0.37)
+- **주의**: 28개 중 최고를 같은 시드로 고른 숫자라 낙관적. kp_pos·gate_tilt_deg·gate_speed·v_min 이 탐색 범위 끝에 붙어 있음 → 검증 뒤 범위를 넓힌 2차 튜닝 후보.
+- **등록**: `scripts/evaluate_navigation.py` 에 `actuator_rcs_t17`, `actuator_rcs_t23` 추가(`_ACTUATOR_RCS_CANDIDATES`). 기본 `actuator_rcs` 는 그대로. 검증에서 버티는 쪽을 `actuator_rcs_tuned` 로 남기고 나머지는 삭제 예정.
+- **실행 중(15:12 시작)**: `out/diag/run_validate.sh` — 두 후보를 평가 시드 0~299, 6종 × 300회로 측정(`out/eval_n300_actuator_rcs_t17.md`, `..._t23.md`). 충전기 연결 + 배터리 30% 이상에서만 시작.
+- **남은 순서**: 후보 검증 → 추정기(MEKF) 재튜닝 → 문서 정리.
+
+## 2026-12-29 15:35 (KST) — 튜닝 제어기 검증(96.1%), 추정기 재튜닝 생략 결정
+
+- **검증(평가 시드 0~299, 6종 × 300회, 위치+속도)**: 17번 1729/1800, 23번 1727/1800 (기본 1589).
+  hard 67 → 88%, divert_hard 66 → 91%(17번). 동률이라 튜닝 점수가 높은 17번을 `actuator_rcs_tuned` 로 등록하고
+  `actuator_rcs_t17`·`_t23` 임시 이름은 삭제. 기본 `actuator_rcs` 는 그대로.
+- **참값 + 튜닝 제어기**: 1740/1800 (96.7%). hard 93%, divert_hard 88%. 위치+속도와 11건 차이(오차 범위 안)
+  → 추정기 재튜닝은 얻을 것이 없어 생략.
+- **남은 실패 71건**: 통과 후 넘어짐 46(hard 25, divert_hard 21), 접지 숫자 초과 19, divert 시간 초과 6.
+  넘어짐은 튜닝 전(18, 27)과 비슷 → 다음 후보는 접지 뒤 거동(엔진 끄는 로직, 다리 폭).
+- **테스트**: `tests/test_ekf.py`, `test_dynamics.py`, `test_mujoco_env.py` 모두 통과.
+- **문서**: `docs/2026-12-29_1535_v1_gps_velocity_retune.md`.
+- 원자료: `out/eval_n300_actuator_rcs_t17.md`, `out/eval_n300_actuator_rcs_t23.md`, `out/eval_n300_tuned_ideal.md`.
+
+## 2026-12-29 18:57 (KST) — FreeCAD 설치, 기체 첫 CAD 모델
+
+- **설치**: `brew install --cask freecad` (FreeCAD 26.3). Ryan 요청("cad 프로그램을 깔고 조작해서 모델링을 올려줘"). Fusion·Onshape 는 계정 로그인이 필요해 FreeCAD 로 함.
+- **모델**: `cad/build_vehicle.py` 가 FreeCAD 안에서 부품 29개를 만든다(`freecadcmd` 로 계산만, `FreeCAD` 로 실행하면 창에 띄우고 그림 저장).
+  산출물 `cad/model/`: `edf_testbed.FCStd`, `edf_testbed.step`, `mass_properties.json`, `mesh/*.stl`, `views/*.png`.
+  좌표: +z 가 노즈, z=0 이 짐벌 축. **부품 치수·무게는 `docs/hardware.md` 의 급별 대표값(실물 아님).**
+  시뮬과 맞춘 것: 발끝 축에서 0.25 m·짐벌 축 아래 0.10 m, 옆 보조 팬 축에서 0.12 m·20° 기울임·무게중심 높이, 짐벌 ±12°.
+- **CAD 계산 vs 시뮬 가정(옆 보조 팬 포함)**:
+  - 질량 3.09 kg vs 2.90 kg
+  - 무게중심 높이(짐벌 축 위) 0.382 m vs 0.450 m — 배터리를 튜브 맨 위에 둬도 0.45 m 에 못 미침
+  - 관성 Ixx/Iyy 0.318 vs 0.123 kg·m² (2.6배), Izz 0.0136 vs 0.0098 (1.4배)
+  - 추력/무게 1.32 vs 1.41. 짐벌 12° 때 각가속도 7.6 vs 21.7 rad/s² (35%)
+- **확인**: 정지 간섭 0건(406쌍). 다리를 짐벌 지지대와 같은 방향(0°)에 두면 다리 2개가 지지대와 겹침(각 154 mm³) → 45° 로 배치.
+  짐벌 ±12° 9자세 접촉 0건, 최소 틈 10 mm, 최저점 지면 위 41.6 mm. 흡기 틈 74 mm(옆 유입 면적 = 팬 면적의 4.3배).
+  무게중심 축 이탈 1.9 mm(추력선 0.28°). 정적 전복각 20.1°.
+- **관성 계산 검산**: FreeCAD `MatrixOfInertia` 가 자기 중심 기준·밀도 1 임을 상자와 누운 원기둥으로 확인.
+- **페이지**: `cad/make_page.py` → `cad/page/`(3D 보기 + 그림 + 표). artifact "로켓 CAD 모델" https://claude.ai/artifact/NZfg1HqHbMn43GGRQyjsoX
+- **하지 않은 것**: CAD 값을 시뮬에 넣어 합격률 재측정(`vehicle.py` 기본값은 그대로). 배터리를 낮춘 짧은 배치 비교.
+
+## 2026-12-29 21:33 (KST) — 축 회전 각도 버그 수정, 배치 → 기체 모델 함수
+
+- **버그**: 축 회전(롤) 제어가 `quat_to_euler(q)[0]` 을 "긴 축으로 돈 각도"로 썼는데, 이 값은 x축 기울기다.
+  (`controllers/rcs_wrapper.py`, `controllers/roll_wrapper.py`, 6월부터.) 정지 자세로 확인:
+  긴 축 30° 회전 → 돌림힘 0, x축 5° 기울기 → −0.524 N·m, y축 5° 기울기 → 0.
+  속도 항(`omega_z`)은 맞아서 스핀은 멈췄고, 기수 방향은 합격 기준에 없어 드러나지 않았다.
+- **수정**(Ryan 승인 "응 고치고"): `quaternion.twist_about_z(q)` — 쿼터니언에서 긴 축 회전각을 바로 구함(오일러각 안 씀) — 과 `wrap_pi` 추가, 두 래퍼가 같이 사용.
+  테스트 2개 추가(`tests/test_dynamics.py`). 한 에피소드 비교: 수정 전 하강 중 기수가 −260°, −60° 돌아감 → 수정 후 −0.1°, +2.7°.
+- **전후 합격률**(MuJoCo, 위치+속도 센서, 시드 0–299, 6 시나리오 × 300):
+  - `actuator_rcs_tuned`: 1729 → **1722**/1800 (96.1 → 95.7%). hard 263→258, divert 294→296, divert_hard 272→268, 나머지 300 그대로.
+  - `actuator_rcs`(기본 게인): 1589 → **1599**/1800 (88.3 → 88.8%).
+  - 둘 다 오차 범위 안. 합격률은 사실상 그대로이고 기수 방향만 잡힌다. 결과 `out/eval_n300_rollfix_{tuned,default}.md`.
+- **배치 → 모델 함수**(Ryan: "부품 위치가 바뀌면 모델도 튜닝도 틀어질 것 같다, 함수 형태로"):
+  - `cad/layout_model.py`: `vehicle_model(battery_z0=240, ...)` → 질량, 무게중심 높이, 관성, 추력/무게, 짐벌 최대 각가속도, 전복각, 간섭 여부.
+    계산 경로는 하나 — 그림을 그리는 `cad/build_vehicle.py` 를 FreeCAD 로 창 없이 돌린다(값 바꿔치기 `LAYOUT_OVERRIDES`, 첫 호출 약 13초, 이후 캐시 `cad/model/layouts/`).
+  - `build_vehicle.py`: 배터리 판·전자부품 판·BEC·배선 길이가 각자 얹힌 부품을 따라가게 함(기본 배치 숫자는 수정 전과 완전히 같음을 확인).
+  - 시뮬 연결: `make_landing_env(vehicle_overrides=...)`, `evaluate_navigation.py --vehicle-json`. MuJoCo 쌍둥이는 무게중심 높이가 바뀌면 기체 형상(발 포함)을 그만큼 옮겨 다시 만든다(`sync_model`). 기본 기체는 변화 없음(hard 258/300 재현).
+    제어기는 같은 모델을 읽는다(`plant_model=nominal`).
+- **배치 4개 비교**(자리 표시 부품):
+
+  | | 시뮬 가정 | 그린 그대로 | 위쪽 묶음 50 mm 아래 | 배터리 아래 | 짧은 배치 |
+  |---|---:|---:|---:|---:|---:|
+  | 질량 kg | 2.900 | 3.090 | 3.090 | 3.090 | 2.934 |
+  | 무게중심 높이 m | 0.450 | 0.382 | 0.365 | 0.253 | 0.201 |
+  | 기울임 관성 kg·m² | 0.1229 | 0.3179 | 0.2881 | 0.1714 | 0.0867 |
+  | 짐벌 최대 각가속도 rad/s² | 21.65 | 7.57 | 7.97 | 9.27 | 13.80 |
+  | 추력/무게 | 1.41 | 1.32 | 1.32 | 1.32 | 1.39 |
+  | 정적 전복각 ° | 17.8 | 20.1 | 20.8 | 26.6 | 30.4 |
+
+  시뮬 가정(팔 0.45 m 에 관성 0.12)은 어떤 배치로도 안 나옴 — 0.8 kg 쯤 되는 팬·짐벌이 0.45 m 아래 있으면 그것만으로 0.16.
+- **모델을 따라가는 것 / 안 따라가는 것**(코드 확인): 기울기 루프와 추력은 `v.mass`, `v.inertia`, `v.engine_offset` 을 곱해 쓰므로 모델이 바뀌면 같이 바뀐다(`pid.py`, `mpc.py`).
+  `RcsWrapper`·`RollPIDWrapper` 의 게인은 N, N·m 절대값이라 따라가지 않는다. 평가의 기체 흔들기는 hard 에서 질량·팔 길이 ±15%, 관성은 안 흔든다.
+- 배치 3개 × `actuator_rcs_tuned` × 300회는 다음 항목(21:52).
+
+## 2026-12-29 21:52 (KST) — 배치별 합격률(같은 튜닝 제어기)
+
+- 조건: MuJoCo, 위치+속도 센서, 시드 0–299, 6 시나리오 × 300, `actuator_rcs_tuned` 게인 그대로, 제어기는 바뀐 모델을 읽음. 21:33–21:52 충전기 연결 상태.
+- **합계 /1800**: 시뮬 가정 기체 1722 (95.7%) · 그린 그대로 **1685 (93.6%)** · 배터리 아래 **1749 (97.2%)** · 짧은 배치 **1783 (99.1%)**.
+  - hard: 258 · 231 · 268 · 291. divert_hard: 268 · 267 · 286 · 295.
+- **실패 유형**: 비행 중 자세 잃음(45° 초과) 0 · 70 · 27 · 0. 접지 OK 뒤 넘어짐 55 · 14 · 1 · 0.
+  키 큰 배치는 짐벌 각가속도가 가정의 35%라 센 바람에서 자세를 잃고, 무게중심이 낮을수록 접지 뒤 넘어짐이 사라진다.
+- **한계**: 제어기가 옛 모델을 쓰는 경우와 배치별 재튜닝은 재지 않음. 바람 힘은 배치와 무관(옆면적 0.045 m² 고정, 무게중심에 작용)이라 키 큰 배치에 유리하게 잡혀 있음. 부품은 대표값.
+- 문서: `docs/2026-12-29_2152_v1_layout_model_function.md`. 결과 `out/eval_n300_layout_*.md`. 커밋 안 함.
+
 <!-- 새 항목은 이 줄 위에 추가 -->

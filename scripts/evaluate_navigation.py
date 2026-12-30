@@ -86,7 +86,35 @@ CONTROLLERS = (
     # actuator-aware constraints ported into the convex landing MPC.
     "spacex_actuator",
     "spacex_actuator2",
+    # Roll-PID-wrapped variants: existing controller + active roll
+    # control via Command.roll_cmd (consumed by edf_vane_torque_max).
+    "pid_roll",
+    "actuator_roll",
+    "actuator_roll_tuned",
+    "scp_warm_roll",
+    # RCS fan-array variants: roll + direct lateral translation (and
+    # optional pitch/yaw assist) via the canted fan ring; needs --edf-rcs.
+    "pid_rcs",
+    "actuator_rcs",
+    "actuator_rcs_tuned",
+    "scp_warm_rcs",
 )
+
+# actuator_rcs re-tuned on the MuJoCo twin with GPS velocity: Optuna trial 17
+# of .tuning/actuator_rcs_mujoco.db (2026-12-29, 28 trials, tuning seeds
+# 1000-1099, hard / divert_hard / divert).  On the evaluation seeds 0-299
+# (300 per scenario, --estimator mekf --gps-velocity --physics mujoco) it
+# passes 1729/1800 against 1589/1800 for the untuned actuator_rcs:
+# hard 67 -> 88 %, divert_hard 66 -> 91 %  (out/eval_n300_actuator_rcs_t17.md).
+# Trial 23 scored the same within noise (1727/1800) and was not kept.
+_ACTUATOR_RCS_TUNED = {
+    "rcs": dict(kp_pos=3.949137, kd_pos=5.298037, force_clamp=4.898219),
+    "gate": dict(creep=0.087895, tight_frac=0.412711,
+                 gate_tilt_deg=9.920791, gate_speed=0.996829,
+                 v_min=0.395783),
+}
+
+
 MODES = ("true", "measured", "estimated")
 
 
@@ -188,6 +216,84 @@ def make_controller(name: str, env, plant_model: str):
         return LandingControllerSpaceX(
             vehicle, env.world, planner_cls=ActuatorMagLagLandingMPC
         )
+    if name == "pid_roll":
+        from rocketsim.controllers import RollPIDWrapper
+        return RollPIDWrapper(LandingPID(vehicle, env.world), vehicle, env.world)
+    if name == "actuator_roll":
+        from rocketsim.controllers import (
+            LandingActuatorAwareWaypointPID,
+            RollPIDWrapper,
+        )
+        return RollPIDWrapper(
+            LandingActuatorAwareWaypointPID(vehicle, env.world),
+            vehicle, env.world,
+        )
+    if name == "actuator_roll_tuned":
+        # Best params from joint actuator+roll tuning (Optuna trial,
+        # .tuning/actuator_roll.db, 2026-06-01) run with --edf-roll
+        # --edf-vane.  n=20 tuning showed worst-case 50 % (divert_hard)
+        # vs the untuned actuator_roll baseline's 44 % -- this controller
+        # exists so n=50 verification can confirm.
+        from rocketsim.controllers import (
+            LandingActuatorAwareWaypointPID,
+            RollPIDWrapper,
+        )
+        inner = LandingActuatorAwareWaypointPID(
+            vehicle, env.world,
+            slew_factor=0.356485,
+            slack_weight=29.539559,
+            q_pos_xy=1.073348,
+            q_final_pos_xy=100.965930,
+            xy_ref_alpha=0.414014,
+            lookahead=13,
+        )
+        return RollPIDWrapper(
+            inner, vehicle, env.world,
+            kp_roll=1.000273,
+            kd_roll=0.473556,
+            ki_roll=4.045720,
+        )
+    if name == "scp_warm_roll":
+        from rocketsim.controllers import (
+            LandingScpWarm6DofWaypointPID,
+            RollPIDWrapper,
+        )
+        return RollPIDWrapper(
+            LandingScpWarm6DofWaypointPID(vehicle, env.world),
+            vehicle, env.world,
+        )
+    if name == "pid_rcs":
+        from rocketsim.controllers import LandingPID, RcsWrapper
+        return RcsWrapper(LandingPID(vehicle, env.world), vehicle, env.world)
+    if name == "actuator_rcs":
+        from rocketsim.controllers import (
+            LandingActuatorAwareWaypointPID,
+            RcsWrapper,
+        )
+        return RcsWrapper(
+            LandingActuatorAwareWaypointPID(vehicle, env.world),
+            vehicle, env.world,
+        )
+    if name == "actuator_rcs_tuned":
+        from rocketsim.controllers import (
+            LandingActuatorAwareWaypointPID,
+            RcsWrapper,
+        )
+        return RcsWrapper(
+            LandingActuatorAwareWaypointPID(
+                vehicle, env.world, **_ACTUATOR_RCS_TUNED["gate"]
+            ),
+            vehicle, env.world, **_ACTUATOR_RCS_TUNED["rcs"],
+        )
+    if name == "scp_warm_rcs":
+        from rocketsim.controllers import (
+            LandingScpWarm6DofWaypointPID,
+            RcsWrapper,
+        )
+        return RcsWrapper(
+            LandingScpWarm6DofWaypointPID(vehicle, env.world),
+            vehicle, env.world,
+        )
     raise ValueError(f"unknown controller: {name}")
 
 
@@ -202,6 +308,29 @@ def summarize_touchdown(env):
     }
 
 
+def _build_estimator(env, estimator_kind: str):
+    """Construct the navigation estimator + its initial estimate.
+
+    Returns (estimator, initial_estimate, is_ekf).  The EKF path consumes the
+    realistic IMU/GPS/baro sensor bundle; the low-pass path filters the
+    full-state measurement.
+    """
+    if estimator_kind == "ekf":
+        from rocketsim.navigation.ekf import EkfStateEstimator
+
+        est_obj = EkfStateEstimator(mass=env.base.mass)
+        return est_obj, est_obj.reset(env.sensor_reading), True
+    if estimator_kind == "mekf":
+        from rocketsim.navigation.mekf import CoupledEkfStateEstimator
+
+        est_obj = CoupledEkfStateEstimator(mass=env.base.mass)
+        return est_obj, est_obj.reset(env.sensor_reading), True
+    est_obj = LowPassStateEstimator(
+        LowPassEstimatorConfig.for_obs_noise(getattr(env, "obs_noise", 0.0))
+    )
+    return est_obj, est_obj.reset(env.measured), False
+
+
 def _run_one_episode(args):
     """Top-level worker function for ProcessPoolExecutor (must be picklable).
 
@@ -209,32 +338,47 @@ def _run_one_episode(args):
     process, runs one episode, and returns a small dict. All work is local to
     the worker, so episodes can run in true parallel across CPU cores.
     """
-    ep, difficulty, controller_name, mode, plant_model, edf_roll, edf_roll_scale = args
+    (ep, difficulty, controller_name, mode, plant_model,
+     edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs,
+     estimator_kind, physics, gps_velocity, vehicle_kwargs) = args
     env = make_landing_env(
-        difficulty, edf_roll=edf_roll, edf_roll_scale=edf_roll_scale
+        difficulty,
+        edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
+        edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
+        edf_rcs=edf_rcs,
+        realistic_sensors=(estimator_kind in ("ekf", "mekf")),
+        gps_velocity=gps_velocity,
+        physics=physics,
+        **(vehicle_kwargs or {}),
     )
     env.reset(seed=ep)
     ctrl = make_controller(controller_name, env, plant_model)
-    estimator = LowPassStateEstimator(
-        LowPassEstimatorConfig.for_obs_noise(getattr(env, "obs_noise", 0.0))
-    )
-    est = estimator.reset(env.measured)
+    estimator, est, is_ekf = _build_estimator(env, estimator_kind)
 
     done = False
     ep_energy = 0.0
     while not done:
-        if mode == "true":
+        if is_ekf:
+            # The EKF tracks the *continuous* (inertial) position; the
+            # controllers regulate to the pad at the origin.  Convert by
+            # subtracting the accumulated divert offset so the divert shows
+            # up as a moved target, not a teleported estimate.
+            ctrl_state = est.copy()
+            ctrl_state[dyn.POS] = ctrl_state[dyn.POS] - env._pad_shift_accum
+        elif mode == "estimated":
+            ctrl_state = est  # low-pass estimate is already pad-relative
+        elif mode == "true":
             ctrl_state = env.state
         elif mode == "measured":
             ctrl_state = env.measured
-        elif mode == "estimated":
-            ctrl_state = est
         else:
             raise ValueError(f"unknown mode: {mode}")
         cmd = ctrl(env.t, ctrl_state)
         ep_energy += cmd.throttle * env.control_dt
         _, _, term, trunc, info = env.step(env.command_to_action(cmd))
-        if mode == "estimated":
+        if is_ekf:
+            est = estimator.update(env.sensor_reading)
+        elif mode == "estimated":
             est = estimator.update(env.measured, env.control_dt)
         done = term or trunc
 
@@ -243,10 +387,40 @@ def _run_one_episode(args):
         "ep": ep,
         "reason": reason,
         "success": bool(info.get("success", False)),
+        # MuJoCo physics only (None otherwise): the touchdown numbers alone,
+        # and whether it came to rest upright.  There, success = both.
+        "touchdown_ok": info.get("touchdown_ok"),
+        "stands": info.get("stands"),
         "energy": ep_energy,
         "touchdown": summarize_touchdown(env) if reason == "touchdown" else None,
     }
     return out
+
+
+class _ContactTally:
+    """Breaks the MuJoCo verdict (success = touchdown numbers ok AND standing at
+    rest) into its parts.  All fields stay None under the built-in physics."""
+
+    def __init__(self) -> None:
+        self.seen = False
+        self.touchdown_ok = 0   # the four touchdown numbers pass (June's criterion)
+        self.fell_after_ok = 0  # ...but it tipped over afterwards (false positives)
+        self.stands = 0         # at rest upright, whatever the touchdown numbers
+
+    def add(self, touchdown_ok, stands) -> None:
+        if stands is None:
+            return
+        self.seen = True
+        self.touchdown_ok += int(bool(touchdown_ok))
+        self.fell_after_ok += int(bool(touchdown_ok) and not stands)
+        self.stands += int(bool(stands))
+
+    def fields(self) -> dict:
+        return {
+            "touchdown_ok": self.touchdown_ok if self.seen else None,
+            "fell_after_ok": self.fell_after_ok if self.seen else None,
+            "stands": self.stands if self.seen else None,
+        }
 
 
 def _aggregate_results(results, env_for_thresholds):
@@ -257,11 +431,13 @@ def _aggregate_results(results, env_for_thresholds):
     fail = {"offset": 0, "vspeed": 0, "hspeed": 0, "tilt": 0}
     touchdown = []
     energy = []
+    tally = _ContactTally()
     sc = env_for_thresholds.scenario
     for r in sorted(results, key=lambda d: d["ep"]):
         reason = r["reason"]
         reasons[reason] = reasons.get(reason, 0) + 1
         succ += int(r["success"])
+        tally.add(r.get("touchdown_ok"), r.get("stands"))
         energy.append(r["energy"])
         if reason == "touchdown" and r["touchdown"] is not None:
             landed += 1
@@ -283,6 +459,7 @@ def _aggregate_results(results, env_for_thresholds):
         "fail": fail,
         "touchdown": touchdown,
         "energy": energy,
+        **tally.fields(),
     }
 
 
@@ -295,64 +472,82 @@ def eval_mode(
     n_workers: int = 1,
     edf_roll: bool = False,
     edf_roll_scale: float = 1.0,
+    edf_vane: bool = False,
+    edf_vane_torque_max: float = 0.5,
+    edf_rcs: bool = False,
+    estimator_kind: str = "lowpass",
+    physics: str = "rocketsim",
+    gps_velocity: bool = False,
+    vehicle_kwargs: dict | None = None,
 ):
+    env_kwargs = dict(
+        edf_roll=edf_roll, edf_roll_scale=edf_roll_scale,
+        edf_vane=edf_vane, edf_vane_torque_max=edf_vane_torque_max,
+        edf_rcs=edf_rcs,
+        realistic_sensors=(estimator_kind in ("ekf", "mekf")),
+        gps_velocity=gps_velocity,
+        physics=physics,
+        **(vehicle_kwargs or {}),
+    )
     if n_workers > 1:
         from concurrent.futures import ProcessPoolExecutor
 
         args_list = [
-            (ep, difficulty, controller_name, mode, plant_model, edf_roll, edf_roll_scale)
+            (ep, difficulty, controller_name, mode, plant_model,
+             edf_roll, edf_roll_scale, edf_vane, edf_vane_torque_max, edf_rcs,
+             estimator_kind, physics, gps_velocity, vehicle_kwargs)
             for ep in range(n)
         ]
         with ProcessPoolExecutor(max_workers=n_workers) as ex:
             results = list(ex.map(_run_one_episode, args_list, chunksize=1))
-        env_ref = make_landing_env(
-            difficulty, edf_roll=edf_roll, edf_roll_scale=edf_roll_scale
-        )
+        env_ref = make_landing_env(difficulty, **env_kwargs)
         env_ref.reset(seed=0)
         return _aggregate_results(results, env_ref)
 
-    env = make_landing_env(
-        difficulty, edf_roll=edf_roll, edf_roll_scale=edf_roll_scale
-    )
+    env = make_landing_env(difficulty, **env_kwargs)
     succ = 0
     landed = 0
     reasons: dict[str, int] = {}
     fail = {"offset": 0, "vspeed": 0, "hspeed": 0, "tilt": 0}
     touchdown = []
     energy = []
+    tally = _ContactTally()
 
     for ep in range(n):
         env.reset(seed=ep)
         ctrl = make_controller(controller_name, env, plant_model)
         # Adaptive estimator: filter strength scales with input noise so
         # clean inputs (hard, obs_noise=0) aren't unnecessarily lagged.
-        estimator = LowPassStateEstimator(
-            LowPassEstimatorConfig.for_obs_noise(getattr(env, "obs_noise", 0.0))
-        )
-        est = estimator.reset(env.measured)
+        estimator, est, is_ekf = _build_estimator(env, estimator_kind)
 
         done = False
         ep_energy = 0.0
         while not done:
-            if mode == "true":
+            if is_ekf:
+                ctrl_state = est.copy()
+                ctrl_state[dyn.POS] = ctrl_state[dyn.POS] - env._pad_shift_accum
+            elif mode == "estimated":
+                ctrl_state = est
+            elif mode == "true":
                 ctrl_state = env.state
             elif mode == "measured":
                 ctrl_state = env.measured
-            elif mode == "estimated":
-                ctrl_state = est
             else:
                 raise ValueError(f"unknown mode: {mode}")
 
             cmd = ctrl(env.t, ctrl_state)
             ep_energy += cmd.throttle * env.control_dt
             _, _, term, trunc, info = env.step(env.command_to_action(cmd))
-            if mode == "estimated":
+            if is_ekf:
+                est = estimator.update(env.sensor_reading)
+            elif mode == "estimated":
                 est = estimator.update(env.measured, env.control_dt)
             done = term or trunc
 
         reason = info.get("reason", "")
         reasons[reason] = reasons.get(reason, 0) + 1
         succ += int(info.get("success", False))
+        tally.add(info.get("touchdown_ok"), info.get("stands"))
         energy.append(ep_energy)
         if reason == "touchdown":
             landed += 1
@@ -375,6 +570,7 @@ def eval_mode(
         "fail": fail,
         "touchdown": touchdown,
         "energy": energy,
+        **tally.fields(),
     }
 
 
@@ -398,7 +594,15 @@ def touchdown_mean(result) -> tuple[float, float, float, float] | None:
 
 def print_result(label: str, result, n: int) -> None:
     print(f"=== {label} (n={n}) ===")
-    print(f"  soft landings : {result['success']}/{n} ({100 * result['success'] / n:.0f}%)")
+    if result.get("stands") is None:
+        print(f"  soft landings : {result['success']}/{n} ({100 * result['success'] / n:.0f}%)")
+    else:
+        ok, fell, st = result["touchdown_ok"], result["fell_after_ok"], result["stands"]
+        print(f"  success       : {result['success']}/{n} ({100 * result['success'] / n:.0f}%)"
+              "  [touchdown numbers ok AND standing at rest]")
+        print(f"  touchdown ok  : {ok}/{n} ({100 * ok / n:.0f}%)  [the four numbers only]")
+        print(f"  fell after ok : {fell}  [passed the numbers, then tipped over]")
+        print(f"  standing      : {st}/{n} ({100 * st / n:.0f}%)  [whatever the touchdown numbers]")
     print(f"  reached ground: {result['landed']}/{n}")
     print(f"  reasons       : {result['reasons']}")
     print(f"  throttle int  : mean {np.mean(result['energy']):.2f}")
@@ -424,8 +628,8 @@ def format_reasons(reasons: dict[str, int]) -> str:
 
 
 def append_markdown_table(lines: list[str], records: list[dict]) -> None:
-    lines.append("| difficulty | controller | plant model | input | success | landed | throttle int | touchdown mean | reasons | landed fail |")
-    lines.append("|---|---|---|---:|---:|---:|---:|---|---|---|")
+    lines.append("| difficulty | controller | plant model | input | success | touchdown ok | fell after ok | stands | landed | throttle int | touchdown mean | reasons | landed fail |")
+    lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|")
     for rec in records:
         result = rec["result"]
         n = rec["episodes"]
@@ -443,6 +647,12 @@ def append_markdown_table(lines: list[str], records: list[dict]) -> None:
         fail = "-"
         if result["success"] < result["landed"]:
             fail = format_reasons({k: v for k, v in result["fail"].items() if v})
+        if result.get("stands") is None:
+            td_ok = fell = stands = "-"  # built-in physics has no ground contact
+        else:
+            td_ok = f"{result['touchdown_ok']}/{n} ({100 * result['touchdown_ok'] / n:.0f}%)"
+            fell = str(result["fell_after_ok"])
+            stands = f"{result['stands']}/{n} ({100 * result['stands'] / n:.0f}%)"
         lines.append(
             "| "
             f"{rec['difficulty']} | "
@@ -450,6 +660,9 @@ def append_markdown_table(lines: list[str], records: list[dict]) -> None:
             f"{rec['plant_model']} | "
             f"{rec['mode']} | "
             f"{result['success']}/{n} ({100 * result['success'] / n:.0f}%) | "
+            f"{td_ok} | "
+            f"{fell} | "
+            f"{stands} | "
             f"{result['landed']}/{n} | "
             f"{np.mean(result['energy']):.2f} | "
             f"{touchdown} | "
@@ -499,6 +712,7 @@ def write_markdown(path: Path, records: list[dict], episodes: int) -> None:
             "- The comparison is only meaningful within each difficulty because `hard` changes initial conditions and disturbances, while `noisy` isolates sensor noise on top of the moderate disturbance preset.",
             "- A controller that improves under `true` but collapses under `measured` is not ready for hardware; it needs a stronger navigation/estimation layer before controller tuning is meaningful.",
             "- `landed fail` breaks down soft-landing misses after reaching the ground: pad offset, vertical speed, horizontal speed, and tilt.",
+            "- With `--physics mujoco`, `success` = touchdown numbers ok AND standing at rest after engine cut. `touchdown ok` is the four numbers alone (what the built-in physics calls success), `fell after ok` counts touchdowns that passed the numbers and then tipped over, `stands` counts vehicles at rest upright whatever the numbers.",
             "",
         ]
     )
@@ -513,7 +727,7 @@ def main() -> int:
         default="noisy",
         choices=[
             "calm", "moderate", "hard", "unknown", "recovery", "noisy",
-            "divert", "divert_hard",
+            "divert", "divert_hard", "spin",
         ],
         help="single difficulty; kept for compatibility",
     )
@@ -560,7 +774,72 @@ def main() -> int:
         help="scale factor on EDF roll torque/inertia (1.0 = single fan, "
              "0.1 = ~90 percent cancelled by counter-rotating fan)",
     )
+    ap.add_argument(
+        "--edf-vane",
+        action="store_true",
+        help="enable exhaust-vane roll control on the vehicle "
+             "(adds active body-z torque authority via Command.roll_cmd)",
+    )
+    ap.add_argument(
+        "--edf-vane-torque-max",
+        type=float,
+        default=0.5,
+        help="maximum vane torque (N·m at full thrust)",
+    )
+    ap.add_argument(
+        "--edf-rcs",
+        action="store_true",
+        help="enable the side-mounted canted RCS fan array "
+             "(throttle-independent roll + direct lateral force; "
+             "used by the *_rcs controllers)",
+    )
+    ap.add_argument(
+        "--estimator",
+        choices=("lowpass", "ekf", "mekf"),
+        default="lowpass",
+        help="navigation estimator: 'lowpass'=full-state (idealized); 'ekf'=cascaded; 'mekf'=coupled error-state EKF. realistic sensors auto-enabled for ekf/mekf. (legacy help: filters the full-state "
+             "measurement (idealized); 'ekf' fuses a realistic IMU + "
+             "intermittent position fix + barometer (forces realistic sensors)",
+    )
+    ap.add_argument(
+        "--physics",
+        choices=("rocketsim", "mujoco"),
+        default="rocketsim",
+        help="physics engine: 'rocketsim'=built-in equations (touchdown = CG at z=0); "
+             "'mujoco'=same forces, MuJoCo rigid body + legs + solid ground "
+             "(touchdown = first contact, plus a 'still standing' check)",
+    )
+    ap.add_argument(
+        "--gps-velocity",
+        action="store_true",
+        help="the GPS fix also carries the receiver's Doppler velocity "
+             "(0.10 m/s per axis, same 5 Hz as the position fix); needs "
+             "--estimator ekf/mekf, and only the mekf fuses it",
+    )
+    ap.add_argument(
+        "--vehicle-json",
+        default=None,
+        help="vehicle model to fly instead of vehicle.py's defaults: a JSON "
+             "file with mass, inertia ([Ixx, Iyy, Izz]), engine_offset and, "
+             "when the side-fan ring is already inside those numbers, "
+             "rcs_array_mass=0.  Written by cad/layout_model.py --sim-json "
+             "(parts layout -> vehicle model).  Controllers read the same "
+             "model.",
+    )
     args = ap.parse_args()
+    if args.gps_velocity and args.estimator != "mekf":
+        ap.error("--gps-velocity needs --estimator mekf")
+    vehicle_kwargs = None
+    if args.vehicle_json:
+        import json as _json
+
+        with open(args.vehicle_json) as f:
+            spec = _json.load(f)
+        vehicle_kwargs = dict(
+            vehicle_overrides={k: spec[k] for k in ("mass", "inertia", "engine_offset")}
+        )
+        if "rcs_array_mass" in spec:
+            vehicle_kwargs["rcs_array_mass"] = float(spec["rcs_array_mass"])
 
     difficulties = (
         [d.strip() for d in args.difficulties.split(",") if d.strip()]
@@ -585,7 +864,9 @@ def main() -> int:
         for controller in controllers:
             print(
                 f"Navigation evaluation @ {difficulty}, "
-                f"controller={controller}, plant_model={args.plant_model}\n"
+                f"controller={controller}, plant_model={args.plant_model}, "
+                f"physics={args.physics}, gps_velocity={args.gps_velocity}, "
+                f"vehicle={args.vehicle_json or 'default'}\n"
             )
             for mode in modes:
                 result = eval_mode(
@@ -597,6 +878,13 @@ def main() -> int:
                     n_workers=args.workers,
                     edf_roll=args.edf_roll,
                     edf_roll_scale=args.edf_roll_scale,
+                    edf_vane=args.edf_vane,
+                    edf_vane_torque_max=args.edf_vane_torque_max,
+                    edf_rcs=args.edf_rcs,
+                    estimator_kind=args.estimator,
+                    physics=args.physics,
+                    gps_velocity=args.gps_velocity,
+                    vehicle_kwargs=vehicle_kwargs,
                 )
                 print_result(mode, result, args.episodes)
                 records.append(

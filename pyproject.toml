@@ -14,6 +14,7 @@ rl = ["gymnasium>=0.29", "stable-baselines3>=2.0", "torch>=2.0"]
 plot = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0"]
 mpc = ["cvxpy>=1.6"]
+mujoco = ["mujoco>=4.2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
